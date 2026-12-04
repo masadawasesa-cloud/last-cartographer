@@ -2,17 +2,64 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>LAST CARTOGRAPHER — chart it before it burns</title>
 <style>
-  html, body { margin: 0; height: 100%; overflow: hidden; background: #060a18; }
-  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  body { display: flex; align-items: center; justify-content: center; }
+  /* The stage keeps the game's 16:9 ratio on any screen — letterboxed,
+     never cropped or stretched, portrait or landscape. */
+  #wrap { position: relative; width: min(100vw, 177.78vh); height: min(56.25vw, 100vh); background: #060a18; }
+  #game { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
   /* Read aloud, never shown: the status line screen readers announce. */
   #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  /* Touch controls: built into the page but only revealed by boot.js on
+     touch devices, and never in screenshot mode. */
+  .touch-ui { display: none; }
+  body.touch .touch-ui { display: block; }
+  .tcluster { position: absolute; z-index: 5; }
+  .tbtn {
+    position: absolute; display: flex; align-items: center; justify-content: center;
+    width: 11vmin; height: 11vmin; min-width: 46px; min-height: 46px; max-width: 86px; max-height: 86px;
+    border-radius: 14px; border: 1.5px solid rgba(140,175,235,0.55);
+    background: rgba(8,13,28,0.55); color: #dfe9ff;
+    font: bold 13px monospace; letter-spacing: 0.04em; text-align: center;
+    touch-action: none; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent;
+  }
+  .tbtn.on { background: rgba(70,200,255,0.4); border-color: #46e0ff; }
+  .tbtn.small { width: 8.5vmin; height: 8.5vmin; min-width: 40px; min-height: 40px; font-size: 11px; }
+  .tbtn.big { width: 13vmin; height: 13vmin; max-width: 100px; max-height: 100px; }
+  /* Wide action buttons: sized so their word fits inside the box at
+     phone vmin scales — a label must never spill onto its neighbour. */
+  .tbtn.wide { width: 15.5vmin; height: 12vmin; min-width: 60px; max-width: 110px; font-size: 11px; overflow: hidden; padding: 0; }
 </style>
 </head>
 <body>
-<canvas id="game" width="1280" height="720" aria-label="LAST CARTOGRAPHER: fly the ark LC-47 PETA, chart and save 47 named worlds before the supernova wall takes them"></canvas>
+<div id="wrap">
+  <canvas id="game" width="1280" height="720" aria-label="LAST CARTOGRAPHER: fly the ark LC-47 PETA, chart and save 47 named worlds before the supernova wall takes them"></canvas>
+  <!-- Left thumb: steering and brake. -->
+  <div class="tcluster touch-ui" style="left:2%; bottom:3%; width:26vmin; height:24vmin;">
+    <button class="tbtn" data-code="KeyA" style="left:0; bottom:0;" aria-label="Steer left">◀</button>
+    <button class="tbtn" data-code="KeyD" style="left:12vmin; bottom:0;" aria-label="Steer right">▶</button>
+    <button class="tbtn small" data-code="KeyS" style="left:6vmin; bottom:12vmin;" aria-label="Brake">BRAKE</button>
+  </div>
+  <!-- Right thumb: thrust and the working actions. -->
+  <div class="tcluster touch-ui" style="right:2%; bottom:3%; width:33vmin; height:25vmin;">
+    <button class="tbtn wide" data-code="KeyW" style="right:0; bottom:0;" aria-label="Thrust">THRUST</button>
+    <button class="tbtn wide" data-code="KeyF" style="right:17vmin; bottom:0;" aria-label="Harvest, hold">HARVEST</button>
+    <button class="tbtn small" data-code="KeyE" style="right:17vmin; bottom:13.5vmin;" aria-label="Scan">SCAN</button>
+    <button class="tbtn small" data-code="Space" style="right:4vmin; bottom:13.5vmin;" aria-label="Dive deeper">DIVE</button>
+  </div>
+  <!-- Top right: map and pause, clear of the wave clock. -->
+  <div class="tcluster touch-ui" style="right:2%; top:13%; width:19vmin; height:9vmin;">
+    <button class="tbtn small" data-code="KeyM" style="right:9.5vmin; top:0;" aria-label="Sector map">MAP</button>
+    <button class="tbtn small" data-code="KeyP" style="right:0; top:0;" aria-label="Pause">❚❚</button>
+  </div>
+  <!-- Centre: confirm, for menus and screens. -->
+  <div class="tcluster touch-ui" style="left:50%; bottom:3%; transform:translateX(-50%); width:11vmin; height:11vmin;">
+    <button class="tbtn" data-code="Enter" style="left:0; bottom:0;" aria-label="Confirm">OK</button>
+  </div>
+</div>
 <p id="status" role="status" aria-live="polite"></p>
 <script type="module">
   import { startLastCartographer } from './src/boot.js';

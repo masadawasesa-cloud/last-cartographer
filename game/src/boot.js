@@ -19,6 +19,32 @@ export function startLastCartographer(canvas) {
   canvas.addEventListener('pointerdown', () => unlockAudio());
   window.addEventListener('keydown', () => unlockAudio(), { once: true });
 
+  // Touch controls: on touch devices (and never in screenshot mode) the
+  // on-screen buttons write into the same held/pressed sets the keyboard
+  // uses, so the game logic cannot tell the two apart.
+  const touchCapable = navigator.maxTouchPoints > 0 || 'ontouchstart' in window;
+  if (!shotName && touchCapable) {
+    document.body.classList.add('touch');
+    for (const btn of document.querySelectorAll('[data-code]')) {
+      const code = btn.getAttribute('data-code');
+      const release = () => {
+        input.held.delete(code);
+        btn.classList.remove('on');
+      };
+      btn.addEventListener('pointerdown', (event) => {
+        event.preventDefault();
+        unlockAudio();
+        input.held.add(code);
+        input.pressed.add(code);
+        btn.classList.add('on');
+        try { btn.setPointerCapture(event.pointerId); } catch { /* older engines */ }
+      });
+      btn.addEventListener('pointerup', release);
+      btn.addEventListener('pointercancel', release);
+      btn.addEventListener('contextmenu', (event) => event.preventDefault());
+    }
+  }
+
   // The state the driver reads: screen, lit worlds, depth, wave, fuel.
   window.__lastCartographer = { game, shot: shotName || null };
 

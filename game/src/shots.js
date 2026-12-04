@@ -125,9 +125,14 @@ function stageScan(game) {
     const input = { ...emptyInput(), scan: true };
     stepGame(game, input, STEP);
   }
-  // Frame the planet above the ship with a gap, not underneath it.
-  const gap = Math.hypot(target.x - game.ship.x, target.y - game.ship.y);
-  if (gap < 400) parkBesideWorld(game, target, 420, 0);
+  // Frame the planet beside the ship, clear of the hull: the bigger
+  // reworked ship hides a head-on world behind its own ring, so the
+  // staged frame parks with a lateral offset at the same range.
+  parkBesideWorld(game, target, 300, 310);
+  // Ease the nose off the world so it sits beside the hull in frame,
+  // not behind it — a scan is a ship ability, it does not need the bow
+  // pointed dead at the world.
+  game.ship.angle += 0.55;
   setWaveClock(game, 400);
   game.ship.fuel = 96;
   game.screen = 'play';
