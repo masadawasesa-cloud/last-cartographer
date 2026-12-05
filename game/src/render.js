@@ -1901,6 +1901,58 @@ const embers = [];
   }
 }
 
+// Flame tongues (environment Step 3): pre-baked flame strips in a
+// few seeded variants — tapered, curved silhouettes with the heat
+// gradient baked in — plus a fixed table of world-space anchors,
+// so each tongue stays attached to the same stretch of front as
+// the camera moves and the wall expands. Per frame the tongues
+// are plain drawImage calls: no gradients, no allocation.
+const tongueSprites = [];
+{
+  const rng = mulberry32(90210);
+  for (let v = 0; v < 5; v += 1) {
+    const c = document.createElement('canvas');
+    c.width = 256;
+    c.height = 128;
+    const bctx = c.getContext('2d');
+    const bend = range(rng, -16, 16);
+    const fat = range(rng, 0.8, 1.15);
+    const shape = (scale, alpha) => {
+      const g = bctx.createLinearGradient(6, 64, 250, 64);
+      g.addColorStop(0, `rgba(255,238,180,${0.95 * alpha})`);
+      g.addColorStop(0.35, `rgba(255,166,54,${0.75 * alpha})`);
+      g.addColorStop(0.75, `rgba(255,102,26,${0.38 * alpha})`);
+      g.addColorStop(1, 'rgba(255,80,16,0)');
+      bctx.fillStyle = g;
+      bctx.beginPath();
+      bctx.moveTo(6, 64 - 10 * scale);
+      bctx.bezierCurveTo(60, 64 - 40 * fat * scale, 150, 64 - 26 * scale + bend * 0.4, 250, 64 + bend * scale);
+      bctx.bezierCurveTo(150, 64 + 24 * scale + bend * 0.4, 60, 64 + 38 * fat * scale, 6, 64 + 10 * scale);
+      bctx.closePath();
+      bctx.fill();
+    };
+    shape(1.18, 0.35); // soft outer body
+    shape(0.82, 0.9); // bright core
+    tongueSprites.push(c);
+  }
+}
+
+const tongueAnchors = [];
+{
+  const rng = mulberry32(424243);
+  let a = 0;
+  while (a < Math.PI * 2) {
+    a += range(rng, 0.028, 0.075);
+    tongueAnchors.push({
+      ang: a,
+      variant: Math.floor(rng() * tongueSprites.length) % tongueSprites.length,
+      len: range(rng, 0.75, 1.3),
+      wid: range(rng, 0.8, 1.25),
+      phase: rng() * Math.PI * 2,
+    });
+  }
+}
+
 function drawSupernovaWall(ctx, ship, wall, timeSec) {
   const shipR = Math.hypot(ship.x, ship.y);
   const countdown = Math.max(0, (shipR - wall.radius) / wall.speed);
@@ -2010,29 +2062,33 @@ function drawSupernovaWall(ctx, ship, wall, timeSec) {
   blobLayer(2, flameBlobs[0], 118, 0.35, 1.7);
   blobLayer(3, flameBlobs[1], 92, 0.45, 2.3);
   blobLayer(5, flameBlobs[2], 44, 0.5, 3.1);
-  // Tongues: elongated flames licking away from the star, outward.
-  for (let i = 1; i < points.length; i += 6) {
-    const p = points[i];
-    let dx = p.x - starP.x;
-    let dy = p.y - starP.y;
-    const dl = Math.hypot(dx, dy) || 1;
-    dx /= dl;
-    dy /= dl;
-    const len = Math.max(6, 130 * p.scale * (0.7 + 0.5 * Math.sin(i * 0.53 + timeSec * 2.6)));
-    const wid = len * 0.34;
-    const tipX = p.x + dx * len;
-    const tipY = p.y + dy * len;
-    const grad = ctx.createLinearGradient(p.x, p.y, tipX, tipY);
-    grad.addColorStop(0, 'rgba(255,178,64,0.75)');
-    grad.addColorStop(0.6, 'rgba(255,110,26,0.4)');
-    grad.addColorStop(1, 'rgba(255,80,16,0)');
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.moveTo(p.x - dy * wid, p.y + dx * wid);
-    ctx.lineTo(tipX, tipY);
-    ctx.lineTo(p.x + dy * wid, p.y - dx * wid);
-    ctx.closePath();
-    ctx.fill();
+  // Tongues: pre-baked flame strips on seeded world-space anchors,
+  // licking away from the star, outward. Each base sits on the
+  // boiling edge (the front's own displacement), each length
+  // breathes slowly on its own phase, and a slow global pulse
+  // rides on top — no per-frame gradients, alpha capped per tongue.
+  const wallPulse = 0.9 + 0.1 * Math.sin(timeSec * 0.5);
+  for (const t of tongueAnchors) {
+    const p = projectToScreen(ship, Math.cos(t.ang) * wall.radius, Math.sin(t.ang) * wall.radius);
+    if (!p.visible) continue;
+    let ux = p.x - starP.x;
+    let uy = p.y - starP.y;
+    const ul = Math.hypot(ux, uy) || 1;
+    ux /= ul;
+    uy /= ul;
+    const boil = Math.sin(t.ang * 22 + timeSec * 1.35) * 11 + Math.sin(t.ang * 47 - timeSec * 2.15) * 6.5;
+    const bx = p.x + ux * boil * p.scale;
+    const by = p.y + uy * boil * p.scale;
+    if (bx < -320 || bx > VIEW_W + 320 || by < -320 || by > VIEW_H + 320) continue;
+    const flick = 0.84 + 0.16 * Math.sin(timeSec * 1.1 + t.phase);
+    const len = Math.max(8, 210 * t.len * flick * p.scale);
+    const wid = len * 0.52 * t.wid;
+    ctx.save();
+    ctx.translate(bx, by);
+    ctx.rotate(Math.atan2(uy, ux));
+    ctx.globalAlpha = 0.85 * wallPulse;
+    ctx.drawImage(tongueSprites[t.variant], 0, -wid / 2, len, wid);
+    ctx.restore();
   }
   // Embers thrown off the front, drifting outward and fading.
   ctx.fillStyle = '#ffc46b';
