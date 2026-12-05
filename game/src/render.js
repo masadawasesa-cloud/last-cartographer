@@ -9,19 +9,40 @@
 // a true terminator, night-side city lights, an atmosphere rim. The sky
 // is a cylindrical nebula panorama that turns with the ship, warmed from
 // the star's side. The wall is layered flame, smoke and embers.
-import { VIEW_W, VIEW_H, FOV, SHIP_SCREEN_X, SHIP_SCREEN_Y, DEPTH_SQUEEZE, GATE_RADIUS } from './config.js';
+import { VIEW_W, VIEW_H, FOV, WORLD_PROJECTION_X, WORLD_PROJECTION_Y, SHIP_DRAW_X, SHIP_DRAW_Y, SHIP_EMITTER_X, SHIP_EMITTER_Y, DEPTH_SQUEEZE, GATE_RADIUS, SCAN_RADIUS } from './config.js';
 import { mulberry32, makeValueNoise, range, hashString } from './random.js';
 import { WORLD_TYPES } from './worlds.js';
 import { nearestWorldInRange } from './harvest.js';
 
+// The system star's hue, defined once. The nebula's star-glow
+// gradient and every planet's atmosphere rim are built from these
+// values — there is one star, and this is its colour family.
+const STAR_CORE = [255, 116, 44];
+const STAR_MID = [214, 64, 26];
+const STAR_RIM = [255, 140, 70];
+
 // Visual radius of a world in world units, by ring: the deeper the ring,
 // the bigger the planet looms when the ship closes in.
-const PLANET_RADIUS = { RIM: 240, DRIFT: 300, DEEP: 380, CORE: 480 };
+// Visual radius by world TYPE (render only): the ring a world sits in
+// is its orbital position, not its size. Scan and harvest ranges are
+// separate centre-to-centre gameplay numbers and do not read this.
+export const PLANET_RADIUS = { ocean: 360, garden: 350, archive: 480, ember: 330, tomb: 310, forge: 350 };
+
+// The harvest effect's OWN radius table, keyed by orbit ring. These
+// are the post-Prompt-4 values (RIM 240, DRIFT 300, DEEP 380, CORE
+// 480) and they did not change when the planet discs moved to
+// per-type radii in Prompt 5 — Denny's ruling: the planet stage
+// changes the discs, never the beam/progress geometry. (A shared
+// table silently broke the beam once: the type-keyed lookup of a
+// ring name is undefined, and NaN geometry draws nothing.)
+export const EFFECT_RADIUS = { RIM: 240, DRIFT: 300, DEEP: 380, CORE: 480 };
 
 // --- Chase projection -------------------------------------------------
 
 // Project a world point into screen space from behind the ship. Forward
 // distance shrinks the scale; lateral distance slides across the screen.
+// The anchor is the WORLD PROJECTION point (the ship's aim height), not
+// the ship sprite's draw position — the two are separate constants.
 export function projectToScreen(ship, x, y) {
   const dx = x - ship.x;
   const dy = y - ship.y;
@@ -31,8 +52,8 @@ export function projectToScreen(ship, x, y) {
   const lateral = -dx * fy + dy * fx;
   const scale = FOV / (FOV + forward);
   return {
-    x: SHIP_SCREEN_X + lateral * scale,
-    y: SHIP_SCREEN_Y - forward * scale * DEPTH_SQUEEZE,
+    x: WORLD_PROJECTION_X + lateral * scale,
+    y: WORLD_PROJECTION_Y - forward * scale * DEPTH_SQUEEZE,
     scale,
     forward,
     visible: forward > -80 && forward < 3400,
@@ -61,87 +82,219 @@ export function pickTargetWorld(game) {
   return nearestWorldInRange(ship, sector.worlds, 1e9);
 }
 
-// --- Nebula panorama and stars -------------------------------------------
-// The sky is a cylinder: a wide panorama painted once from fractal noise,
-// scrolled by the ship's heading, so turning the ship turns the sky. A
-// warm wash gathers on the star's side and deepens with the dive — the
-// nebula is the compass, and it never carries a signal colour.
+// --- Nebula: three layers, one sky --------------------------------------
+// FAR: broad, soft clouds on a wide cylinder — it turns slowest.
+// MID: filament structures, the sky's character — it turns faster.
+// NEAR: sparse, soft wisps in projected space — they sweep fastest.
+// Each sector paints its own far/mid panoramas from a stable seed
+// (sector index + star name), so the same sector always shows the
+// same sky and no two sectors share a pattern. Painted layers are
+// cached (at most three sectors). The warm wash still gathers on the
+// star's side — the nebula is the compass — and no layer ever carries
+// a signal colour or a marker-like shape.
 
 const PANO_W = 1600;
 const PANO_H = 450;
-const panoCanvas = document.createElement('canvas');
-panoCanvas.width = PANO_W;
-panoCanvas.height = PANO_H;
-let panoReady = false;
 
-function paintNebulaPanorama() {
-  const ctx = panoCanvas.getContext('2d');
-  const img = ctx.createImageData(PANO_W, PANO_H);
-  const fbmA = makeValueNoise(1717);
-  const fbmB = makeValueNoise(4243);
-  const fbmC = makeValueNoise(9021);
-  // Periodic sampling: each field is crossfaded with itself one period
-  // earlier, weighted by x, so the panorama's right edge is its left edge.
-  const wrapFbm = (fbm, uu, vv, oct, period, t) => {
+export function nebulaLayerScroll(layer, ship) {
+  // The cylinder offset of a panorama layer. The factors ARE the
+  // parallax: far turns and drifts least, mid more.
+  const f = layer === 'far' ? { turn: 0.45, pos: 0.006 } : { turn: 0.75, pos: 0.02 };
+  const raw = (ship.angle / (Math.PI * 2)) * PANO_W * f.turn + ship.x * f.pos + ship.y * f.pos * 0.4;
+  return ((raw % PANO_W) + PANO_W) % PANO_W;
+}
+
+function wrapFbmFactory(fbm) {
+  return (uu, vv, oct, period, t) => {
     const a = fbm(uu, vv, oct);
     const b = fbm(uu - period, vv, oct);
     return a + (b - a) * t;
   };
+}
+
+function paintFarPanorama(seed) {
+  const c = document.createElement('canvas');
+  c.width = PANO_W;
+  c.height = PANO_H;
+  const ctx = c.getContext('2d');
+  const img = ctx.createImageData(PANO_W, PANO_H);
+  const wrapA = wrapFbmFactory(makeValueNoise(seed % 100000));
+  const wrapB = wrapFbmFactory(makeValueNoise((seed >>> 3) % 100000 + 7));
+  const wrapC = wrapFbmFactory(makeValueNoise((seed >>> 5) % 100000 + 13));
   for (let y = 0; y < PANO_H; y += 1) {
     const v = y / PANO_H;
     for (let x = 0; x < PANO_W; x += 1) {
       const t = x / PANO_W;
       const u = t * 14;
-      const n1 = wrapFbm(fbmA, u, v * 5.5, 4, 14, t);
-      const n2 = wrapFbm(fbmB, u * 2.7 + 31, v * 11 + 7, 3, 37.8, t);
-      const warp = wrapFbm(fbmC, u * 0.8 + 90, v * 1.7 + 3, 2, 11.2, t);
-      const cloud = clamp01((n1 - 0.34) * 1.9 + (warp - 0.5) * 0.35);
-      const wisp = clamp01((n2 - 0.55) * 2.6);
+      const n1 = wrapA(u, v * 5.5, 4, 14, t);
+      const n2 = wrapB(u * 2.7 + 31, v * 11 + 7, 3, 37.8, t);
+      const warp = wrapC(u * 0.8 + 90, v * 1.7 + 3, 2, 11.2, t);
+      // Softer than the old single panorama: this is the far layer,
+      // broad and quiet, so mid filaments and planets sit on top.
+      const cloud = clamp01((n1 - 0.36) * 1.6 + (warp - 0.5) * 0.3);
+      const wisp = clamp01((n2 - 0.58) * 2.2);
       const i = (y * PANO_W + x) * 4;
-      // Deep space base, indigo clouds, violet bodies, magenta wisps and
-      // a breath of teal in the thinnest places.
-      let r = 7 + cloud * 34 + wisp * 66;
-      let g = 8 + cloud * 22 + wisp * 30;
-      let b = 22 + cloud * 78 + wisp * 88;
-      const violet = clamp01((n1 - 0.52) * 2.2);
-      r += violet * 42;
-      b += violet * 30;
-      const thin = clamp01((0.3 - n1) * 2.4) * clamp01((n2 - 0.4) * 2);
-      g += thin * 26;
-      b += thin * 30;
-      img.data[i] = Math.min(255, r);
-      img.data[i + 1] = Math.min(255, g);
-      img.data[i + 2] = Math.min(255, b);
+      let rr = 6 + cloud * 26 + wisp * 44;
+      let gg = 7 + cloud * 17 + wisp * 20;
+      let bb = 19 + cloud * 62 + wisp * 62;
+      const violet = clamp01((n1 - 0.54) * 1.9);
+      rr += violet * 32;
+      bb += violet * 22;
+      img.data[i] = Math.min(255, rr);
+      img.data[i + 1] = Math.min(255, gg);
+      img.data[i + 2] = Math.min(255, bb);
       img.data[i + 3] = 255;
     }
   }
   ctx.putImageData(img, 0, 0);
-  // Bright knots: a few soft cores where the cloud is densest.
-  const rng = mulberry32(5150);
-  for (let k = 0; k < 26; k += 1) {
+  return c;
+}
+
+function paintMidPanorama(seed) {
+  const c = document.createElement('canvas');
+  c.width = PANO_W;
+  c.height = PANO_H;
+  const ctx = c.getContext('2d');
+  const img = ctx.createImageData(PANO_W, PANO_H);
+  const wrapR = wrapFbmFactory(makeValueNoise((seed >>> 4) % 100000 + 29));
+  const wrapH = wrapFbmFactory(makeValueNoise((seed >>> 6) % 100000 + 41));
+  for (let y = 0; y < PANO_H; y += 1) {
+    const v = y / PANO_H;
+    const bandFade = Math.pow(Math.sin(Math.PI * Math.min(1, Math.max(0, (v - 0.04) / 0.92))), 0.7);
+    for (let x = 0; x < PANO_W; x += 1) {
+      const t = x / PANO_W;
+      const u = t * 16;
+      const n = wrapR(u, v * 6.5 + 3, 3, 16, t);
+      const ridge = 1 - Math.abs(2 * n - 1);
+      const fil = clamp01((ridge - 0.87) * 7) * bandFade;
+      if (fil <= 0.01) continue;
+      const hueMix = wrapH(u * 0.7 + 55, v * 2 + 9, 2, 11.2, t);
+      const i = (y * PANO_W + x) * 4;
+      // Indigo filaments shading toward magenta; never a signal hue.
+      // Kept thin and faint: structure over the far layer, never a
+      // second sky that fills the frame.
+      img.data[i] = 74 + hueMix * 88;
+      img.data[i + 1] = 62 + hueMix * 30;
+      img.data[i + 2] = 148 - hueMix * 18;
+      img.data[i + 3] = Math.min(120, fil * 130);
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  // A few soft knots where filaments gather.
+  const rng = mulberry32(seed ^ 0x9e37);
+  for (let k = 0; k < 14; k += 1) {
     const kx = rng() * PANO_W;
-    const ky = rng() * PANO_H;
-    const kr = 40 + rng() * 130;
-    const warm = rng() < 0.3;
+    const ky = PANO_H * (0.25 + rng() * 0.5);
+    const kr = 30 + rng() * 80;
     const grad = ctx.createRadialGradient(kx, ky, 0, kx, ky, kr);
-    grad.addColorStop(0, warm ? 'rgba(255,170,110,0.20)' : 'rgba(170,160,255,0.16)');
+    grad.addColorStop(0, 'rgba(168,150,255,0.13)');
     grad.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = grad;
     ctx.fillRect(kx - kr, ky - kr, kr * 2, kr * 2);
   }
-  panoReady = true;
+  return c;
+}
+
+const nebulaCache = new Map();
+
+function sectorNebula(game) {
+  const key = `${game.sectorIndex ?? 0}|${game.sector.star}`;
+  let entry = nebulaCache.get(key);
+  if (!entry) {
+    const seed = hashString(`neb|${key}`);
+    entry = { far: paintFarPanorama(seed), mid: paintMidPanorama(seed ^ 0x51ab) };
+    nebulaCache.set(key, entry);
+    if (nebulaCache.size > 3) nebulaCache.delete(nebulaCache.keys().next().value);
+  }
+  return entry;
+}
+
+function drawPanoLayer(ctx, canvas, off, yOff) {
+  ctx.drawImage(canvas, off, 0, PANO_W - off, PANO_H, 0, yOff, PANO_W - off, VIEW_H + 100);
+  if (off > 0) {
+    ctx.drawImage(canvas, 0, 0, off, PANO_H, PANO_W - off, yOff, off, VIEW_H + 100);
+  }
+}
+
+// Near wisps: soft, elongated dust shapes in projected space. They
+// are the closest layer, so they sweep fastest as the ship moves —
+// pure depth cueing, far too faint and soft to read as objects.
+const wispSprites = [];
+{
+  for (let v = 0; v < 3; v += 1) {
+    const c = document.createElement('canvas');
+    c.width = 256;
+    c.height = 128;
+    const wctx = c.getContext('2d');
+    const rng = mulberry32(6000 + v * 77);
+    for (let k = 0; k < 7; k += 1) {
+      const gx = 40 + rng() * 176;
+      const gy = 34 + rng() * 60;
+      const gr = 26 + rng() * 52;
+      const grad = wctx.createRadialGradient(gx, gy, 0, gx, gy, gr);
+      grad.addColorStop(0, v === 1 ? 'rgba(150,138,180,0.16)' : 'rgba(126,120,168,0.15)');
+      grad.addColorStop(1, 'rgba(0,0,0,0)');
+      wctx.fillStyle = grad;
+      wctx.fillRect(gx - gr, gy - gr, gr * 2, gr * 2);
+    }
+    wispSprites.push(c);
+  }
+}
+
+const wisps = [];
+{
+  const rng = mulberry32(8181);
+  for (let i = 0; i < 24; i += 1) {
+    wisps.push({
+      x: range(rng, -1600, 1600), y: range(rng, -1600, 1600),
+      s: range(rng, 150, 380), sprite: i % 3, alpha: range(rng, 0.35, 0.8),
+      rot: rng() * Math.PI,
+    });
+  }
+}
+
+function drawNearWisps(ctx, ship) {
+  for (const w of wisps) {
+    if (w.x - ship.x > 1600) w.x -= 3200;
+    if (w.x - ship.x < -1600) w.x += 3200;
+    if (w.y - ship.y > 1600) w.y -= 3200;
+    if (w.y - ship.y < -1600) w.y += 3200;
+    const p = projectToScreen(ship, w.x, w.y);
+    if (!p.visible) continue;
+    const size = w.s * p.scale;
+    if (size < 30 || size > 900) continue;
+    ctx.save();
+    ctx.globalAlpha = w.alpha * 0.16 * clamp01(p.scale * 1.6);
+    ctx.translate(p.x, p.y);
+    ctx.rotate(w.rot);
+    ctx.drawImage(wispSprites[w.sprite], -size, -size / 2, size * 2, size);
+    ctx.restore();
+  }
+  ctx.globalAlpha = 1;
 }
 
 function drawNebula(ctx, game) {
-  if (!panoReady) paintNebulaPanorama();
   const { ship, dive, wall } = game;
-  // Heading turns the cylinder; ship position parallaxes it a touch.
-  let off = (ship.angle / (Math.PI * 2)) * PANO_W + ship.x * 0.012 + ship.y * 0.004;
-  off = ((off % PANO_W) + PANO_W) % PANO_W;
+  const layers = sectorNebula(game);
   const yOff = -50 + Math.min(30, Math.hypot(ship.x, ship.y) * 0.004);
-  ctx.drawImage(panoCanvas, off, 0, PANO_W - off, PANO_H, 0, yOff, PANO_W - off, VIEW_H + 100);
-  if (off > 0) {
-    ctx.drawImage(panoCanvas, 0, 0, off, PANO_H, PANO_W - off, yOff, off, VIEW_H + 100);
+  drawPanoLayer(ctx, layers.far, nebulaLayerScroll('far', ship), yOff);
+  drawPanoLayer(ctx, layers.mid, nebulaLayerScroll('mid', ship), yOff);
+  drawNearWisps(ctx, ship);
+  // Dark space held around the active target: a soft local dim over
+  // the sky layers only (worlds, the star, and the wall are drawn
+  // after this and are untouched), so filaments never compete with
+  // the planet the player is working on.
+  const tgt = pickTargetWorld(game);
+  if (tgt) {
+    const tp = projectToScreen(ship, tgt.x, tgt.y);
+    if (tp.visible) {
+      const tr = PLANET_RADIUS[tgt.type] * tp.scale * 1.7 + 70;
+      const dg = ctx.createRadialGradient(tp.x, tp.y, tr * 0.3, tp.x, tp.y, tr);
+      dg.addColorStop(0, 'rgba(3,4,10,0.45)');
+      dg.addColorStop(1, 'rgba(3,4,10,0)');
+      ctx.fillStyle = dg;
+      ctx.fillRect(tp.x - tr, tp.y - tr, tr * 2, tr * 2);
+    }
   }
   // Warm wash from the star's side: stronger when the ship faces the
   // star, dives deeper, or the wall closes in.
@@ -154,8 +307,8 @@ function drawNebula(ctx, game) {
   const gx = Math.max(-260, Math.min(VIEW_W + 260, sp.x));
   const gy = Math.max(-200, Math.min(VIEW_H + 200, sp.y));
   const grad = ctx.createRadialGradient(gx, gy, 60, gx, gy, 880);
-  grad.addColorStop(0, `rgba(255,116,44,${0.34 * heat})`);
-  grad.addColorStop(0.55, `rgba(214,64,26,${0.16 * heat})`);
+  grad.addColorStop(0, `rgba(${STAR_CORE[0]},${STAR_CORE[1]},${STAR_CORE[2]},${0.34 * heat})`);
+  grad.addColorStop(0.55, `rgba(${STAR_MID[0]},${STAR_MID[1]},${STAR_MID[2]},${0.16 * heat})`);
   grad.addColorStop(1, 'rgba(120,20,10,0)');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, VIEW_W, VIEW_H);
@@ -207,43 +360,224 @@ function drawStarfield(ctx, ship, timeSec) {
 }
 
 // --- Debris ---------------------------------------------------------------
+// Three classes in loose clusters: fine dust, irregular rocks, and a
+// few large wreck fragments. Each item's silhouette is painted ONCE
+// to its own small canvas — a jagged polygon with a lit face and a
+// dark face, wrecks with one long straight hull edge and panel seams.
+// No lights, no markers, no signal colours: debris is a speed and
+// depth witness only, and it never interacts with anything. Around
+// the active target and the harvest beam it thins out or steps aside
+// entirely, so it can never cover the planet, the beam, or a label.
+
+function paintDebrisSprite(item) {
+  const pad = 4;
+  const size = Math.ceil(item.r * 2) + pad * 2;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d');
+  const rng = mulberry32(item.seed);
+  const cx = size / 2;
+  const cy = size / 2;
+  const pts = [];
+  const n = item.cls === 'wreck' ? 7 : 8;
+  for (let i = 0; i < n; i += 1) {
+    const a = (i / n) * Math.PI * 2;
+    const rr = item.r * (0.62 + rng() * 0.5);
+    pts.push([cx + Math.cos(a) * rr, cy + Math.sin(a) * rr * 0.82]);
+  }
+  if (item.cls === 'wreck') {
+    // One long straight edge, like a sheared hull plate.
+    pts[0] = [cx - item.r * 0.95, cy - item.r * 0.3];
+    pts[1] = [cx + item.r * 0.95, cy - item.r * 0.42];
+  }
+  const path = () => {
+    ctx.beginPath();
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < pts.length; i += 1) ctx.lineTo(pts[i][0], pts[i][1]);
+    ctx.closePath();
+  };
+  path();
+  ctx.fillStyle = `rgb(${Math.round(52 * item.tone + 26)},${Math.round(44 * item.tone + 20)},${Math.round(38 * item.tone + 16)})`;
+  ctx.fill();
+  // The lit face: a lighter wedge toward the sprite's upper-left,
+  // clipped to the silhouette. Rotation carries it around, so the
+  // light seems to slide across the tumbling fragment.
+  ctx.save();
+  path();
+  ctx.clip();
+  const grad = ctx.createLinearGradient(cx - item.r, cy - item.r, cx + item.r * 0.4, cy + item.r * 0.6);
+  grad.addColorStop(0, `rgba(204,186,158,${0.66 * item.tone + 0.24})`);
+  grad.addColorStop(0.55, 'rgba(120,104,84,0.12)');
+  grad.addColorStop(1, 'rgba(0,0,0,0.28)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+  if (item.cls === 'wreck') {
+    ctx.strokeStyle = 'rgba(10,8,6,0.5)';
+    ctx.lineWidth = 1;
+    for (let i = 0; i < 3; i += 1) {
+      const yy = cy - item.r * 0.4 + i * item.r * 0.38;
+      ctx.beginPath();
+      ctx.moveTo(cx - item.r * 0.8, yy);
+      ctx.lineTo(cx + item.r * 0.8, yy + item.r * 0.1);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+  return c;
+}
+
+function paintDustSprite(item) {
+  const c = document.createElement('canvas');
+  c.width = 16;
+  c.height = 8;
+  const ctx = c.getContext('2d');
+  const grad = ctx.createRadialGradient(8, 4, 0, 8, 4, 7);
+  grad.addColorStop(0, `rgba(168,158,140,${0.5 * item.tone + 0.2})`);
+  grad.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 16, 8);
+  return c;
+}
 
 const debris = [];
 {
   const rng = mulberry32(4242);
-  for (let i = 0; i < 70; i += 1) {
-    debris.push({
-      x: range(rng, -2600, 2600), y: range(rng, -2600, 2600),
-      r: range(rng, 2, 9), rot: rng() * Math.PI * 2, spin: range(rng, -0.4, 0.4),
-      tone: range(rng, 0.25, 0.6),
-    });
+  const clusters = [];
+  for (let i = 0; i < 5; i += 1) clusters.push({ x: range(rng, -2300, 2300), y: range(rng, -2300, 2300) });
+  const addItems = (count, cls, rMin, rMax, spread) => {
+    for (let i = 0; i < count; i += 1) {
+      const cl = clusters[Math.floor(rng() * clusters.length)];
+      const item = {
+        cls,
+        x: cl.x + (rng() + rng() - 1) * spread,
+        y: cl.y + (rng() + rng() - 1) * spread,
+        r: range(rng, rMin, rMax),
+        rot: rng() * Math.PI * 2,
+        spin: range(rng, -0.35, 0.35) * (cls === 'wreck' ? 0.4 : 1),
+        tone: range(rng, 0.3, 0.75),
+        seed: 1000 + debris.length * 131,
+        sprite: null,
+      };
+      item.sprite = cls === 'dust' ? paintDustSprite(item) : paintDebrisSprite(item);
+      debris.push(item);
+    }
+  };
+  addItems(44, 'dust', 1, 2.2, 900);
+  addItems(20, 'rock', 3.5, 9.5, 620);
+  addItems(8, 'wreck', 11, 19, 520);
+  // A near subset on a tighter wrap cell, so some dust and rocks are
+  // usually in the ship's near field — the speed witness a player
+  // actually sees at the frame's edges.
+  const nearClusters = [{ x: 0, y: 0 }];
+  for (let i = 0; i < 13; i += 1) {
+    const cl = nearClusters[0];
+    const cls = i < 8 ? 'dust' : i < 11 ? 'rock' : 'wreck';
+    const item = {
+      cls,
+      x: cl.x + (rng() + rng() - 1) * 950,
+      y: cl.y + (rng() + rng() - 1) * 950,
+      r: cls === 'dust' ? range(rng, 1, 2.2) : cls === 'rock' ? range(rng, 6, 13) : range(rng, 12, 18),
+      rot: rng() * Math.PI * 2,
+      spin: range(rng, -0.35, 0.35) * (cls === 'wreck' ? 0.4 : 1),
+      tone: range(rng, 0.35, 0.8),
+      seed: 5000 + i * 131,
+      sprite: null,
+      wrap: 950,
+    };
+    item.sprite = cls === 'dust' ? paintDustSprite(item) : paintDebrisSprite(item);
+    debris.push(item);
   }
 }
 
-function drawDebris(ctx, ship, dt) {
+// Read-only view of the debris field's current screen positions —
+// used by the staging pages to pick a real moment (and by tests).
+// Apply only the debris wrap shifts for a ship position, without
+// drawing — lets staging/tools evaluate the field cheaply.
+export function settleDebris(ship) {
   for (const rock of debris) {
-    let dx = rock.x - ship.x;
-    let dy = rock.y - ship.y;
-    if (dx > 2600) rock.x -= 5200;
-    if (dx < -2600) rock.x += 5200;
-    if (dy > 2600) rock.y -= 5200;
-    if (dy < -2600) rock.y += 5200;
+    const wrap = rock.wrap || 2600;
+    for (let k = 0; k < 4; k += 1) {
+      if (rock.x - ship.x > wrap) rock.x -= wrap * 2;
+      else if (rock.x - ship.x < -wrap) rock.x += wrap * 2;
+      else break;
+    }
+    for (let k = 0; k < 4; k += 1) {
+      if (rock.y - ship.y > wrap) rock.y -= wrap * 2;
+      else if (rock.y - ship.y < -wrap) rock.y += wrap * 2;
+      else break;
+    }
+  }
+}
+
+export function debrisScreenDump(ship) {
+  const out = [];
+  for (const rock of debris) {
+    const p = projectToScreen(ship, rock.x, rock.y);
+    if (!p.visible) continue;
+    out.push({ cls: rock.cls, x: p.x, y: p.y, r: Math.max(0.7, rock.r * p.scale) });
+  }
+  return out;
+}
+
+function drawDebris(ctx, ship, dt, game) {
+  // Protection zone: the active target's disc, and the harvest beam
+  // segment while a channel runs. Debris yields to both.
+  let shield = null;
+  let beam = null;
+  if (game) {
+    const t = pickTargetWorld(game);
+    if (t) {
+      const tp = projectToScreen(ship, t.x, t.y);
+      if (tp.visible) shield = { x: tp.x, y: tp.y, r: PLANET_RADIUS[t.type] * tp.scale * 1.12 };
+    }
+    const cw = game.harvest.channelWorld;
+    if (cw) {
+      const cp = projectToScreen(ship, cw.x, cw.y);
+      if (cp.visible) {
+        const pr = EFFECT_RADIUS[cw.ring] * cp.scale;
+        const blend = Math.min(1, Math.max(0, (cp.forward - 300) / 150));
+        beam = {
+          x1: 0, y1: 0,
+          x2: cp.x + (-0.35 + (-0.42 + 0.35) * blend) * pr,
+          y2: cp.y + (0.18 + (0.55 - 0.18) * blend) * pr,
+        };
+        const e = shipEmitterScreen(ship, game.harvest, 0);
+        beam.x1 = e.x; beam.y1 = e.y;
+      }
+    }
+  }
+  const segDist = (px, py, b) => {
+    const vx = b.x2 - b.x1;
+    const vy = b.y2 - b.y1;
+    const L2 = vx * vx + vy * vy || 1;
+    const tt = Math.max(0, Math.min(1, ((px - b.x1) * vx + (py - b.y1) * vy) / L2));
+    return Math.hypot(px - (b.x1 + vx * tt), py - (b.y1 + vy * tt));
+  };
+  for (const rock of debris) {
+    const wrap = rock.wrap || 2600;
+    if (rock.x - ship.x > wrap) rock.x -= wrap * 2;
+    if (rock.x - ship.x < -wrap) rock.x += wrap * 2;
+    if (rock.y - ship.y > wrap) rock.y -= wrap * 2;
+    if (rock.y - ship.y < -wrap) rock.y += wrap * 2;
     rock.rot += rock.spin * dt;
     const p = projectToScreen(ship, rock.x, rock.y);
     if (!p.visible) continue;
-    const r = Math.max(0.6, rock.r * p.scale);
+    let alpha = (rock.cls === 'dust' ? 0.3 : 0.5) + 0.45 * p.scale;
+    if (shield && Math.hypot(p.x - shield.x, p.y - shield.y) < shield.r + rock.r * p.scale) {
+      if (rock.cls !== 'dust') continue;
+      alpha *= 0.25;
+    }
+    if (beam && segDist(p.x, p.y, beam) < 16 + rock.r * p.scale) {
+      if (rock.cls !== 'dust') continue;
+      alpha *= 0.3;
+    }
+    const r = Math.max(0.7, rock.r * p.scale);
     ctx.save();
     ctx.translate(p.x, p.y);
     ctx.rotate(rock.rot);
-    ctx.globalAlpha = 0.35 + 0.45 * p.scale;
-    ctx.fillStyle = `rgb(${Math.round(90 * rock.tone + 40)},${Math.round(70 * rock.tone + 30)},${Math.round(60 * rock.tone + 26)})`;
-    ctx.beginPath();
-    ctx.moveTo(-r, -r * 0.6);
-    ctx.lineTo(r * 0.7, -r);
-    ctx.lineTo(r, r * 0.5);
-    ctx.lineTo(-r * 0.4, r);
-    ctx.closePath();
-    ctx.fill();
+    ctx.globalAlpha = Math.min(0.85, alpha);
+    ctx.drawImage(rock.sprite, -r - 4 * p.scale, -r - 4 * p.scale, (r + 4 * p.scale) * 2, (r + 4 * p.scale) * 2);
     ctx.restore();
   }
   ctx.globalAlpha = 1;
@@ -252,8 +586,10 @@ function drawDebris(ctx, ship, dt) {
 // --- Planets: pre-painted sprites -----------------------------------------
 // Every world's face is painted ONCE, from its own seed, and cached: the
 // pattern a player sees far away is the same pattern that fills the frame
-// up close. Surfaces are layered fields — continents, detail, cloud — lit
-// by one fixed light so the terminator falls across every world alike.
+// up close. Surfaces are layered fields — continents, detail, cloud —
+// lit from the system star: the light direction is the world's own
+// direction toward the sector origin, so each world's terminator falls
+// on its star side, and the cached face never depends on the camera.
 
 const planetSprites = new Map();
 const SPRITE = 512;
@@ -281,8 +617,12 @@ const SURFACES = {
     landLow: [52, 128, 92], landHigh: [196, 178, 118], cloud: true, lights: true,
   },
   garden: {
-    deep: [14, 62, 66], mid: [30, 110, 96], shallow: [84, 178, 140],
-    landLow: [66, 148, 62], landHigh: [216, 196, 110], cloud: true, lights: true,
+    // Far-sprite cue (Denny's polish): a clearly darker sea and a
+    // saturated green canopy, so a garden world reads green-on-dark
+    // at thumbnail size where ocean reads bright cyan with pale,
+    // sandy land. Palette only — seeds and shapes unchanged.
+    deep: [6, 28, 58], mid: [10, 56, 88], shallow: [30, 96, 120],
+    landLow: [34, 132, 44], landHigh: [168, 204, 96], cloud: true, lights: true,
   },
   archive: {
     deep: [118, 82, 34], mid: [186, 146, 76], shallow: [242, 216, 152],
@@ -302,13 +642,31 @@ const SURFACES = {
   },
 };
 
+function landmarkAnchors(world) {
+  const seed = hashString(`${world.name}|${world.id}|${world.type}|anchors`);
+  const rng = mulberry32(seed);
+  return {
+    vault: { x: (rng() - 0.5) * 0.4, y: (rng() - 0.5) * 0.26 },
+    monument: { x: (rng() - 0.5) * 0.46, y: (rng() - 0.5) * 0.32 },
+    forge: { x: (rng() - 0.5) * 0.36, y: (rng() - 0.5) * 0.26 },
+    vents: [
+      { x: (rng() - 0.5) * 0.9, y: (rng() - 0.5) * 0.9 },
+      { x: (rng() - 0.5) * 0.9, y: (rng() - 0.5) * 0.9 },
+      { x: (rng() - 0.5) * 0.9, y: (rng() - 0.5) * 0.9 },
+    ],
+  };
+}
+
 function paintPlanetSprite(world) {
   const type = WORLD_TYPES[world.type];
   const surf = SURFACES[world.type];
-  const size = SPRITE;
+  const size = type.silhouette === 'ringed' ? 832 : SPRITE;
   const cx = size / 2;
   const cy = size / 2;
-  const R = size / 2 - 16;
+  // The disc radius is ALWAYS 240 sprite px, whatever the canvas:
+  // ringed worlds get a wider canvas so the rings (to 1.66 disc
+  // radii) are real geometry instead of strokes clipped at the edge.
+  const R = 240;
   const seed = hashString(`${world.name}|${world.id}|${world.type}`);
   const rng = mulberry32(seed);
   const fbmLand = makeValueNoise(seed % 100000);
@@ -317,6 +675,13 @@ function paintPlanetSprite(world) {
   const o1 = rng() * 40;
   const o2 = rng() * 40;
   const o3 = rng() * 40;
+  // Star light for THIS world: unit vector from the world toward the
+  // star at the sector origin, in world (map-frame) coordinates, plus
+  // a toward-viewer component so the day side reads as a sphere.
+  const wl = Math.hypot(world.x, world.y) || 1;
+  const LX = -world.x / wl;
+  const LY = -world.y / wl;
+  const anchors = landmarkAnchors(world);
 
   const main = document.createElement('canvas');
   main.width = size;
@@ -362,8 +727,7 @@ function paintPlanetSprite(world) {
 
   // The surface: one pass, every pixel from the world's own fields.
   const img = ctx.createImageData(size, size);
-  // Light from the upper left, toward the viewer.
-  const L = [-0.52, -0.5, 0.69];
+  const L = [LX, LY, 0.62];
   for (let y = 0; y < size; y += 1) {
     for (let x = 0; x < size; x += 1) {
       const dx = (x - cx) / R;
@@ -378,10 +742,11 @@ function paintPlanetSprite(world) {
         ? 0.03 + Math.pow(diff, 1.3) * 1.14
         : 0.06 + Math.pow(diff, 0.9) * 1.02;
       const i = (y * size + x) * 4;
-      const cont = fbmLand(dx * 2.3 + o1, dy * 2.3 + o2, 3);
+      const landScale = world.type === 'garden' ? 1.85 : 2.3;
+      const cont = fbmLand(dx * landScale + o1, dy * landScale + o2, 3);
       const det = fbmDetail(dx * 6.5 + o3, dy * 6.5, 2);
       let col;
-      if (world.type === 'ember' || world.type === 'forge') {
+      if (world.type === 'ember') {
         // Two ridged fields crossed make a branching crack NETWORK, not
         // blobs: orange-red in the thin cracks, yellow-white where the
         // network crests widest. Lava emits its own light, so the glow
@@ -389,7 +754,12 @@ function paintPlanetSprite(world) {
         const ridge1 = 1 - Math.abs(2 * fbmLand(dx * 3.1 + o1, dy * 3.1 + o2, 3) - 1);
         const ridge2 = 1 - Math.abs(2 * fbmDetail(dx * 6.3 + o3, dy * 6.3, 2) - 1);
         const net = Math.max(ridge1, ridge2 * 0.92);
-        const crack = Math.pow(clamp01((net - 0.865) / 0.135), 1.5);
+        // Hotspots are uneven: a slow heat field decides which parts
+        // of the crack network actually glow, and how hard.
+        const hot = world.type === 'ember'
+          ? 0.35 + fbmCloud(dx * 1.7 + o2, dy * 1.7, 2) * 1.05
+          : 1;
+        const crack = Math.pow(clamp01((net - 0.85) / 0.15), 1.5) * hot;
         const core = Math.pow(clamp01((net - 0.94) / 0.06), 2);
         col = mix3(surf.deep, surf.mid, surf.shallow, clamp01(cont * 1.1 + det * 0.25));
         // Cooling plates: darker patches between the cracks.
@@ -402,6 +772,20 @@ function paintPlanetSprite(world) {
         img.data[i] = Math.min(255, col[0] * light + glowR * (0.35 + crack * 0.75));
         img.data[i + 1] = Math.min(255, col[1] * light + glowG * (0.3 + crack * 0.7));
         img.data[i + 2] = Math.min(255, col[2] * light + glowB * (0.25 + crack * 0.6));
+        img.data[i + 3] = 255;
+        continue;
+      }
+      if (world.type === 'forge') {
+        // Refinery ground: dark rust plates in stepped tones with a
+        // warm stain around the industrial complex. No lava cracks —
+        // that language belongs to ember worlds alone.
+        const plate = Math.floor(clamp01(cont * 1.15 + det * 0.3) * 5) / 5;
+        col = mix3(surf.deep, surf.mid, surf.shallow, clamp01(plate + det * 0.16));
+        const hd = Math.hypot(dx - anchors.forge.x, dy - anchors.forge.y);
+        const stain = clamp01(1 - hd / 0.55) * 0.35;
+        img.data[i] = Math.min(255, col[0] * light + 60 * stain);
+        img.data[i + 1] = Math.min(255, col[1] * light + 26 * stain);
+        img.data[i + 2] = Math.min(255, col[2] * light + 12 * stain);
         img.data[i + 3] = 255;
         continue;
       }
@@ -421,7 +805,7 @@ function paintPlanetSprite(world) {
         // with turbulent wavy edges, running through the parchment ramp.
         const warpB = fbmDetail(dx * 3 + o3, dy * 3, 2);
         const band = 0.5 + 0.5 * Math.sin(dy * 8.5 + (warpB - 0.5) * 5.5 + cont * 2.2);
-        const tone = clamp01(band * 0.7 + cont * 0.44 + det * 0.14);
+        const tone = clamp01(band * 0.3 + cont * 0.52 + det * 0.2);
         col = mix3(surf.deep, surf.mid, surf.shallow, tone);
         img.data[i] = Math.min(255, col[0] * light);
         img.data[i + 1] = Math.min(255, col[1] * light);
@@ -430,14 +814,23 @@ function paintPlanetSprite(world) {
         continue;
       }
       // Land-and-sea worlds (ocean, garden).
-      const land = cont > 0.52;
-      if (land) {
+      const land = cont > (world.type === 'garden' ? 0.45 : 0.52);
+      if (land && world.type === 'garden') {
+        // Terraced canopy: the land field quantised into contour
+        // steps reads as terraced planting; pale clearings where the
+        // detail field crests are habitat meadows.
+        const stepIdx = Math.floor(clamp01((cont - 0.45) * 2.6) * 6);
+        const steps = stepIdx / 6;
+        col = mix3(surf.landLow, surf.landHigh, surf.landHigh, clamp01(steps + det * 0.2));
+        if (stepIdx % 2 === 1) { col[0] *= 0.8; col[1] *= 0.84; col[2] *= 0.8; }
+        if (det > 0.7) col = [176, 214, 116];
+      } else if (land) {
         col = mix3(surf.landLow, surf.landHigh, surf.landHigh, clamp01((cont - 0.52) * 2.4 + det * 0.35));
       } else {
         col = mix3(surf.deep, surf.mid, surf.shallow, clamp01(cont * 1.7 + det * 0.2));
       }
       // Polar caps on the living worlds.
-      if (world.type !== 'archive' && Math.abs(dy) > 0.86 && det > 0.3) {
+      if (world.type === 'ocean' && Math.abs(dy) > 0.86 && det > 0.3) {
         col = [232, 240, 246];
       }
       let r = col[0] * light;
@@ -451,14 +844,14 @@ function paintPlanetSprite(world) {
       // Clouds: a swirled field laid over the lit side.
       if (surf.cloud) {
         const swirl = fbmCloud(dx * 3 + dy * 1.4 + o3, dy * 3 - dx * 0.8, 3);
-        const ca = clamp01((swirl - 0.56) * 3.2) * clamp01(diff * 2.4);
+        const ca = clamp01((swirl - (world.type === 'garden' ? 0.61 : 0.56)) * 3.2) * clamp01(diff * 2.4);
         r += (238 - r) * ca * 0.75;
         g += (242 - g) * ca * 0.75;
         b += (246 - b) * ca * 0.75;
       }
       // City lights: settlements clustered on the night side of
       // inhabited worlds, like the reference's lit coastlines.
-      if (surf.lights && land && diff < 0.2) {
+      if (surf.lights && world.souls > 0 && land && diff < 0.2) {
         const cluster = fbmDetail(dx * 5 + o1, dy * 5, 2);
         const s = sparkle(x >> 1, y >> 1, seed % 7919);
         if (cluster > 0.52 && s > 0.972) {
@@ -498,11 +891,11 @@ function paintPlanetSprite(world) {
       const cr = 1.5 + rng() * 3.6;
       ctx.fillStyle = 'rgba(8,8,12,0.4)';
       ctx.beginPath();
-      ctx.arc(px + cr * 0.3, py + cr * 0.3, cr, 0, Math.PI * 2);
+      ctx.arc(px - LX * cr * 0.3, py - LY * cr * 0.3, cr, 0, Math.PI * 2);
       ctx.fill();
       ctx.fillStyle = 'rgba(230,232,238,0.35)';
       ctx.beginPath();
-      ctx.arc(px - cr * 0.25, py - cr * 0.25, cr * 0.8, 0, Math.PI * 2);
+      ctx.arc(px + LX * cr * 0.25, py + LY * cr * 0.25, cr * 0.8, 0, Math.PI * 2);
       ctx.fill();
     }
     for (let k = 0; k < 34; k += 1) {
@@ -519,23 +912,23 @@ function paintPlanetSprite(world) {
       ctx.beginPath();
       ctx.arc(px, py, cr, 0, Math.PI * 2);
       ctx.fill();
-      // Hard shadow inside the bowl, on the anti-light side (the light
-      // comes from the upper left, so shadow pools lower right).
+      // Hard shadow inside the bowl, pooled on the anti-star side;
+      // bright rim where the starlight grazes it.
+      const lang2 = Math.atan2(LY, LX);
       ctx.fillStyle = 'rgba(5,5,9,0.62)';
       ctx.beginPath();
-      ctx.arc(px + cr * 0.22, py + cr * 0.22, cr * 0.82, Math.PI * -0.15, Math.PI * 0.85);
+      ctx.arc(px - LX * cr * 0.22, py - LY * cr * 0.22, cr * 0.82, lang2 + Math.PI - 1.0, lang2 + Math.PI + 1.0);
       ctx.lineTo(px, py);
       ctx.closePath();
       ctx.fill();
-      // Bright rim on the lit side.
       ctx.strokeStyle = 'rgba(238,240,246,0.65)';
       ctx.lineWidth = Math.max(1.2, cr * 0.11);
       ctx.beginPath();
-      ctx.arc(px, py, cr * 0.94, Math.PI * 0.95, Math.PI * 1.8);
+      ctx.arc(px, py, cr * 0.94, lang2 - 0.85, lang2 + 0.85);
       ctx.stroke();
       ctx.strokeStyle = 'rgba(8,8,12,0.6)';
       ctx.beginPath();
-      ctx.arc(px, py, cr * 0.94, Math.PI * 1.95, Math.PI * 2.6);
+      ctx.arc(px, py, cr * 0.94, lang2 + Math.PI - 0.65, lang2 + Math.PI + 0.65);
       ctx.stroke();
       // Central peak in the hero craters.
       if (cr > R * 0.1) {
@@ -558,11 +951,186 @@ function paintPlanetSprite(world) {
     ctx.restore();
   }
 
+  // --- Landmarks: one built structure per built world type, placed
+  // from the world's anchors — the silhouette that names the type at
+  // thumbnail size, identical on every visit.
+  if (world.type === 'archive' || world.type === 'tomb' || world.type === 'forge' || world.type === 'ember') {
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, R, 0, Math.PI * 2);
+    ctx.clip();
+    if (world.type === 'archive') {
+      // The vault: three stepped tiers and a sealed door, lit from
+      // the star side. A building, not a gas giant's bands.
+      const vx = cx + anchors.vault.x * R;
+      const vy = cy + anchors.vault.y * R;
+      ctx.fillStyle = 'rgba(20,12,2,0.4)';
+      ctx.beginPath();
+      ctx.ellipse(vx, vy + R * 0.17, R * 0.36, R * 0.07, 0, 0, Math.PI * 2);
+      ctx.fill();
+      const tiers = [[0.68, 0], [0.52, 1], [0.36, 2]];
+      for (const [wFrac, lvl] of tiers) {
+        const w = R * wFrac;
+        const h = R * 0.115;
+        const top = vy + R * 0.16 - lvl * h;
+        ctx.fillStyle = lvl === 2 ? '#7d5e2a' : '#644a20';
+        ctx.fillRect(vx - w / 2, top - h, w, h);
+        ctx.fillStyle = 'rgba(255,240,196,0.5)';
+        ctx.fillRect(vx - w / 2, top - h, w, 2.5);
+        ctx.fillStyle = 'rgba(30,20,4,0.55)';
+        ctx.fillRect(vx - w / 2, top - 2, w, 2);
+      }
+      // Light-side wash: the star-facing half of the vault is brighter.
+      ctx.fillStyle = 'rgba(255,244,205,0.16)';
+      const lw = R * 0.68;
+      if (LX < 0) ctx.fillRect(vx - lw / 2, vy - R * 0.19, lw / 2, R * 0.36);
+      else ctx.fillRect(vx, vy - R * 0.19, lw / 2, R * 0.36);
+      // The door: dark, sealed, with one gold slit of light.
+      ctx.fillStyle = '#120b04';
+      ctx.fillRect(vx - R * 0.055, vy + R * 0.01, R * 0.11, R * 0.15);
+      ctx.fillStyle = '#ffd65a';
+      ctx.fillRect(vx - 1, vy + R * 0.015, 2, R * 0.145);
+      // Dome and beacon on the top tier.
+      ctx.fillStyle = '#c9a24f';
+      ctx.beginPath();
+      ctx.arc(vx, vy - R * 0.185, R * 0.055, Math.PI, 0);
+      ctx.fill();
+      ctx.fillStyle = '#ffe9a8';
+      ctx.beginPath();
+      ctx.arc(vx, vy - R * 0.26, 2.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    if (world.type === 'tomb') {
+      // The monument: one tall obelisk among the craters, with its
+      // shadow thrown away from the star.
+      const mx = cx + anchors.monument.x * R;
+      const my = cy + anchors.monument.y * R;
+      ctx.fillStyle = 'rgba(6,6,10,0.4)';
+      ctx.beginPath();
+      ctx.moveTo(mx - R * 0.05, my);
+      ctx.lineTo(mx + R * 0.05, my);
+      ctx.lineTo(mx + R * 0.05 - LX * R * 0.3, my - LY * R * 0.3);
+      ctx.lineTo(mx - R * 0.05 - LX * R * 0.3, my - LY * R * 0.3);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#1d2026';
+      ctx.fillRect(mx - R * 0.11, my - R * 0.012, R * 0.22, R * 0.034);
+      ctx.fillStyle = '#2b3038';
+      ctx.beginPath();
+      ctx.moveTo(mx - R * 0.07, my - R * 0.012);
+      ctx.lineTo(mx - R * 0.032, my - R * 0.4);
+      ctx.lineTo(mx + R * 0.032, my - R * 0.4);
+      ctx.lineTo(mx + R * 0.07, my - R * 0.012);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillRect(mx - R * 0.085, my - R * 0.4, R * 0.17, R * 0.032);
+      ctx.fillStyle = '#454a55';
+      ctx.beginPath();
+      ctx.moveTo(mx, my - R * 0.44);
+      ctx.lineTo(mx + R * 0.013, my - R * 0.4);
+      ctx.lineTo(mx - R * 0.013, my - R * 0.4);
+      ctx.closePath();
+      ctx.fill();
+      // The starlit edge.
+      ctx.strokeStyle = 'rgba(226,232,240,0.85)';
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      if (LX < 0) { ctx.moveTo(mx - R * 0.07, my - R * 0.012); ctx.lineTo(mx - R * 0.032, my - R * 0.4); }
+      else { ctx.moveTo(mx + R * 0.07, my - R * 0.012); ctx.lineTo(mx + R * 0.032, my - R * 0.4); }
+      ctx.stroke();
+      // Two broken stubs keep it company.
+      ctx.fillStyle = '#2b2e36';
+      ctx.fillRect(mx - R * 0.17, my - R * 0.07, R * 0.045, R * 0.07);
+      ctx.fillRect(mx + R * 0.13, my - R * 0.045, R * 0.04, R * 0.045);
+    }
+    if (world.type === 'forge') {
+      // The complex: tanks, chimneys and pipe runs — an industrial
+      // silhouette, drawn dark against the rust ground.
+      const fx = cx + anchors.forge.x * R;
+      const fy = cy + anchors.forge.y * R;
+      ctx.save();
+      ctx.translate(fx, fy);
+      ctx.scale(1.6, 1.6);
+      ctx.translate(-fx, -fy);
+      ctx.fillStyle = 'rgba(8,2,2,0.42)';
+      ctx.beginPath();
+      ctx.ellipse(fx, fy + R * 0.1, R * 0.3, R * 0.09, 0, 0, Math.PI * 2);
+      ctx.fill();
+      const tank = (tx, ty, tr, th) => {
+        ctx.fillStyle = '#6e3a2c';
+        ctx.fillRect(tx - tr, ty - th, tr * 2, th);
+        ctx.beginPath();
+        ctx.arc(tx, ty - th, tr, Math.PI, 0);
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(255,170,120,0.5)';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(tx, ty - th, tr, Math.PI * 1.15, Math.PI * 1.7);
+        ctx.stroke();
+      };
+      tank(fx - R * 0.13, fy + R * 0.08, R * 0.055, R * 0.07);
+      tank(fx + R * 0.01, fy + R * 0.1, R * 0.07, R * 0.09);
+      const chimney = (tx, ty, ch) => {
+        ctx.fillStyle = '#38201c';
+        ctx.fillRect(tx - R * 0.017, ty - ch, R * 0.034, ch);
+        ctx.fillStyle = '#a8563c';
+        ctx.fillRect(tx - R * 0.02, ty - ch, R * 0.04, R * 0.012);
+      };
+      chimney(fx + R * 0.11, fy + R * 0.09, R * 0.21);
+      chimney(fx + R * 0.18, fy + R * 0.1, R * 0.15);
+      // One chimney smokes.
+      for (let k = 0; k < 4; k += 1) {
+        ctx.fillStyle = `rgba(168,158,150,${0.15 - k * 0.03})`;
+        ctx.beginPath();
+        ctx.ellipse(fx + R * 0.11 + k * R * 0.014, fy + R * 0.09 - R * 0.21 - k * R * 0.045, R * (0.02 + k * 0.011), R * (0.014 + k * 0.008), 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      // Pipe runs along the ground.
+      ctx.strokeStyle = '#93543a';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(fx - R * 0.13, fy + R * 0.075);
+      ctx.lineTo(fx + R * 0.01, fy + R * 0.095);
+      ctx.lineTo(fx + R * 0.11, fy + R * 0.085);
+      ctx.stroke();
+      // Facility lights: small amber work lights, only where the
+      // world actually holds people or fuel.
+      if (world.souls > 0 || world.fuelCache > 0) {
+        ctx.fillStyle = '#ffb14e';
+        const dots = [[-0.13, 0.0], [-0.02, 0.03], [0.05, 0.1], [0.11, -0.02], [0.16, 0.06], [-0.07, 0.1], [0.2, 0.1], [-0.18, 0.08]];
+        for (const [ox, oy] of dots) {
+          ctx.beginPath();
+          ctx.arc(fx + ox * R, fy + oy * R, 1.9, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+    if (world.type === 'ember') {
+      // Ash plumes: soft grey wisps leaning off the vents.
+      for (const v of anchors.vents) {
+        const vx = cx + v.x * R * 0.8;
+        const vy = cy + v.y * R * 0.8;
+        for (let k = 0; k < 4; k += 1) {
+          ctx.fillStyle = `rgba(154,143,136,${0.13 - k * 0.028})`;
+          ctx.beginPath();
+          ctx.ellipse(vx + k * R * 0.02, vy - k * R * 0.05, R * (0.03 + k * 0.016), R * (0.02 + k * 0.01), 0, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.fillStyle = 'rgba(255,140,50,0.8)';
+        ctx.beginPath();
+        ctx.arc(vx, vy, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+
   // Sphere finish: a highlight toward the light, a dark limb away from
   // it, so the disc reads as a ball at any size.
   ctx.save();
   ctx.globalCompositeOperation = 'source-atop';
-  const sheen = ctx.createRadialGradient(cx - R * 0.42, cy - R * 0.44, R * 0.08, cx, cy, R * 1.3);
+  const sheen = ctx.createRadialGradient(cx + LX * R * 0.42, cy + LY * R * 0.44, R * 0.08, cx, cy, R * 1.3);
   sheen.addColorStop(0, 'rgba(255,248,226,0.34)');
   sheen.addColorStop(0.4, 'rgba(255,248,226,0.05)');
   sheen.addColorStop(0.78, 'rgba(3,5,16,0.12)');
@@ -572,7 +1140,7 @@ function paintPlanetSprite(world) {
   ctx.restore();
 
   // Forge spires: shaded rock teeth on the silhouette.
-  if (type.silhouette === 'spiked') {
+  if (type.silhouette === 'spiked' && world.type !== 'forge') {
     for (let k = 0; k < 15; k += 1) {
       const a = (k / 15) * Math.PI * 2 + rng() * 0.24;
       const h = R * (0.1 + rng() * 0.17);
@@ -603,7 +1171,7 @@ function paintPlanetSprite(world) {
   ctx.save();
   const halo = ctx.createRadialGradient(cx, cy, R * 0.98, cx, cy, R * 1.1);
   halo.addColorStop(0, 'rgba(0,0,0,0)');
-  halo.addColorStop(0.55, type.cloud + '2e');
+  halo.addColorStop(0.55, `rgba(${STAR_RIM[0]},${STAR_RIM[1]},${STAR_RIM[2]},0.17)`);
   halo.addColorStop(1, 'rgba(0,0,0,0)');
   ctx.fillStyle = halo;
   ctx.fillRect(0, 0, size, size);
@@ -615,7 +1183,7 @@ function paintPlanetSprite(world) {
   ctx.stroke();
   // The bright limb: the rim blazes where the light grazes it, like the
   // cyan edge on the Earth reference. Centred on the light's direction.
-  const lang = Math.atan2(-0.5, -0.52);
+  const lang = Math.atan2(LY, LX);
   ctx.globalAlpha = 0.22;
   ctx.lineWidth = 9;
   ctx.beginPath();
@@ -659,18 +1227,295 @@ export function getPlanetSprite(world) {
   return sprite;
 }
 
+// The taken variant of a world's face: the same painted sprite run
+// through a controlled desaturation and darkening, built once and
+// cached. A world the wave has taken keeps its silhouette and its
+// geography — it reads as drained of colour, not as vanished.
+const takenSprites = new Map();
+
+function getTakenSprite(world) {
+  const key = `w${world.id}`;
+  let c = takenSprites.get(key);
+  if (!c) {
+    const base = getPlanetSprite(world).main;
+    c = document.createElement('canvas');
+    c.width = base.width;
+    c.height = base.height;
+    const tctx = c.getContext('2d');
+    tctx.drawImage(base, 0, 0);
+    const img = tctx.getImageData(0, 0, c.width, c.height);
+    const d = img.data;
+    for (let i = 0; i < d.length; i += 4) {
+      if (d[i + 3] === 0) continue;
+      const lum = 0.35 * d[i] + 0.45 * d[i + 1] + 0.2 * d[i + 2];
+      d[i] = (lum * 0.78 + d[i] * 0.22) * 0.78;
+      d[i + 1] = (lum * 0.78 + d[i + 1] * 0.22) * 0.78;
+      d[i + 2] = (lum * 0.78 + d[i + 2] * 0.22) * 0.82;
+    }
+    tctx.putImageData(img, 0, 0);
+    takenSprites.set(key, c);
+  }
+  return c;
+}
+
+// Renderer-local: when each world was first seen taken, so the wave's
+// passing can leave a brief sweeping trace and then settle. Visual
+// bookkeeping only — no game state is read or written here beyond
+// the world's existing state field.
+const takenFxAt = new Map();
+
+// The detail layer: fine structure painted from the SAME seed, fields
+// and anchors as the base face, on a transparent canvas of the same
+// size. drawWorld fades it in as the disc grows on screen — approaching
+// a world reveals more of it; nothing is ever re-randomised.
+const detailSprites = new Map();
+
+function paintDetailSprite(world) {
+  const base = getPlanetSprite(world);
+  const size = base.main.width;
+  const cx = size / 2;
+  const cy = size / 2;
+  const R = 240;
+  const seed = hashString(`${world.name}|${world.id}|${world.type}`);
+  const rng = mulberry32(seed);
+  const fbmLand = makeValueNoise(seed % 100000);
+  const fbmDetail = makeValueNoise((seed >>> 3) % 100000 + 7);
+  const o1 = rng() * 40;
+  const o2 = rng() * 40;
+  const o3 = rng() * 40;
+  const wl = Math.hypot(world.x, world.y) || 1;
+  const LX = -world.x / wl;
+  const LY = -world.y / wl;
+  const L = [LX, LY, 0.62];
+  const anchors = landmarkAnchors(world);
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d');
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(cx, cy, R, 0, Math.PI * 2);
+  ctx.clip();
+  const diffAt = (dx, dy) => {
+    const nz = Math.sqrt(Math.max(0, 1 - dx * dx - dy * dy));
+    return Math.max(0, dx * L[0] + dy * L[1] + nz * L[2]);
+  };
+  if ((world.type === 'ocean' || world.type === 'garden') && world.souls > 0) {
+    // Denser settlement lights on the night side, same fields as base.
+    for (let gy = -R; gy < R; gy += 3) {
+      for (let gx = -R; gx < R; gx += 3) {
+        const dx = gx / R;
+        const dy = gy / R;
+        if (dx * dx + dy * dy > 0.96) continue;
+        const landScale = world.type === 'garden' ? 1.85 : 2.3;
+      const cont = fbmLand(dx * landScale + o1, dy * landScale + o2, 3);
+        if (cont <= 0.52) continue;
+        if (diffAt(dx, dy) >= 0.22) continue;
+        const cluster = fbmDetail(dx * 5 + o1, dy * 5, 2);
+        const sp = sparkle((cx + gx) >> 1, (cy + gy) >> 1, (seed % 7919) + 31);
+        if (cluster > 0.5 && sp > 0.9) {
+          ctx.fillStyle = 'rgba(255,196,110,0.9)';
+          ctx.fillRect(cx + gx, cy + gy, 1.7, 1.7);
+        }
+      }
+    }
+  }
+  if (world.type === 'garden') {
+    // Habitat domes: pale shells seated on the land.
+    for (let gy = -R; gy < R; gy += 26) {
+      for (let gx = -R; gx < R; gx += 26) {
+        const dx = gx / R;
+        const dy = gy / R;
+        if (dx * dx + dy * dy > 0.8) continue;
+        const landScale = world.type === 'garden' ? 1.85 : 2.3;
+      const cont = fbmLand(dx * landScale + o1, dy * landScale + o2, 3);
+        const det = fbmDetail(dx * 6.5 + o3, dy * 6.5, 2);
+        if (cont > 0.56 && det > 0.62 && diffAt(dx, dy) > 0.25) {
+          ctx.fillStyle = 'rgba(226,244,196,0.5)';
+          ctx.beginPath();
+          ctx.arc(cx + gx, cy + gy, 4.6, Math.PI, 0);
+          ctx.fill();
+          ctx.fillStyle = 'rgba(120,160,80,0.6)';
+          ctx.fillRect(cx + gx - 4.6, cy + gy, 9.2, 1.4);
+        }
+      }
+    }
+  }
+  if (world.type === 'archive') {
+    // Vault seams and a warmer door glow.
+    const vx = cx + anchors.vault.x * R;
+    const vy = cy + anchors.vault.y * R;
+    ctx.strokeStyle = 'rgba(40,28,6,0.5)';
+    ctx.lineWidth = 1.2;
+    for (const fx2 of [-0.2, -0.07, 0.07, 0.2]) {
+      ctx.beginPath();
+      ctx.moveTo(vx + fx2 * R, vy - R * 0.19);
+      ctx.lineTo(vx + fx2 * R, vy + R * 0.16);
+      ctx.stroke();
+    }
+    ctx.fillStyle = 'rgba(255,214,90,0.35)';
+    ctx.fillRect(vx - R * 0.045, vy + R * 0.015, R * 0.09, R * 0.145);
+    ctx.fillStyle = '#ffe9a8';
+    for (const fx2 of [-0.3, 0.3]) {
+      ctx.beginPath();
+      ctx.arc(vx + fx2 * R, vy + R * 0.1, 1.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  if (world.type === 'ember') {
+    // Micro crack branches near the vents.
+    ctx.strokeStyle = 'rgba(255,120,40,0.55)';
+    ctx.lineWidth = 1.1;
+    for (const v of anchors.vents) {
+      const vx = cx + v.x * R * 0.8;
+      const vy = cy + v.y * R * 0.8;
+      for (let k = 0; k < 7; k += 1) {
+        const a = sparkle(k * 3, 11, seed % 541) * Math.PI * 2;
+        const len = 6 + sparkle(k, 7, seed % 389) * 13;
+        ctx.beginPath();
+        ctx.moveTo(vx, vy);
+        ctx.lineTo(vx + Math.cos(a) * len, vy + Math.sin(a) * len);
+        ctx.stroke();
+      }
+    }
+  }
+  if (world.type === 'tomb') {
+    // Fine crater grain.
+    for (let k = 0; k < 130; k += 1) {
+      const a = rng() * Math.PI * 2;
+      const rr = Math.sqrt(rng()) * R * 0.94;
+      const px = cx + Math.cos(a) * rr;
+      const py = cy + Math.sin(a) * rr;
+      const cr = 0.8 + rng() * 1.8;
+      ctx.fillStyle = 'rgba(8,8,12,0.35)';
+      ctx.beginPath();
+      ctx.arc(px - LX * cr * 0.3, py - LY * cr * 0.3, cr, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  if (world.type === 'forge' && (world.souls > 0 || world.fuelCache > 0)) {
+    // Extra work lights sprinkled over the complex apron.
+    const fx = cx + anchors.forge.x * R;
+    const fy = cy + anchors.forge.y * R;
+    ctx.fillStyle = 'rgba(255,177,78,0.85)';
+    for (let k = 0; k < 16; k += 1) {
+      const ox = (sparkle(k, 3, seed % 673) - 0.5) * 0.55;
+      const oy = (sparkle(5, k, seed % 673) - 0.5) * 0.3;
+      ctx.beginPath();
+      ctx.arc(fx + ox * R, fy + oy * R + R * 0.05, 1.3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+  return c;
+}
+
+export function getDetailSprite(world) {
+  const key = `w${world.id}`;
+  let sprite = detailSprites.get(key);
+  if (!sprite) {
+    sprite = paintDetailSprite(world);
+    detailSprites.set(key, sprite);
+  }
+  return sprite;
+}
+
 function drawWorld(ctx, ship, world, showLabels, target, timeSec) {
   const p = projectToScreen(ship, world.x, world.y);
   if (!p.visible) return;
-  const radius = PLANET_RADIUS[world.ring] * p.scale;
+  const radius = PLANET_RADIUS[world.type] * p.scale;
   if (radius < 2) return;
   const sprite = getPlanetSprite(world);
   const alpha = clamp01(0.35 + p.scale * 0.9);
+  const taken = world.state === 'taken';
+  const effAlpha = taken ? alpha * 0.8 : alpha;
+  // The sprite's disc is 480 of its canvas width; the box follows the
+  // canvas so ringed worlds (wider canvas) keep their true geometry.
+  const box = radius * (sprite.main.width / 240);
+  // The face's terminator is baked in the map frame (light from the
+  // world's own direction to the star). Rotate the face so that baked
+  // direction lands on the star's PROJECTED direction for this
+  // camera: as the ship turns, the light on the disc turns with the
+  // sky. The star sits at the sector origin.
+  let faceRot = 0;
+  if (world.x !== 0 || world.y !== 0) {
+    const relX = -world.x;
+    const relY = -world.y;
+    const fA = Math.cos(ship.angle);
+    const fB = Math.sin(ship.angle);
+    const lat = relX * -fB + relY * fA;
+    const fwd = relX * fA + relY * fB;
+    const screenAng = Math.atan2(-fwd * DEPTH_SQUEEZE, lat);
+    const bakeAng = Math.atan2(relY, relX);
+    faceRot = screenAng - bakeAng;
+  }
+  if (world.state !== 'taken') {
+    // A near-opaque backing disc under a living world's face: bright
+    // effects behind it — above all the supernova wall's flare — are
+    // dimmed over the disc, so the surface and its label stay
+    // readable when the wall crosses the view. Taken worlds keep
+    // their drained, shadowed treatment instead.
+    ctx.save();
+    ctx.fillStyle = 'rgba(5,7,16,0.88)';
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, radius * 0.995, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
   ctx.save();
-  ctx.globalAlpha = world.state === 'taken' ? alpha * 0.35 : alpha;
-  ctx.drawImage(sprite.main, p.x - radius, p.y - radius, radius * 2, radius * 2);
-  if (sprite.front) ctx.drawImage(sprite.front, p.x - radius, p.y - radius, radius * 2, radius * 2);
+  ctx.globalAlpha = effAlpha;
+  ctx.translate(p.x, p.y);
+  ctx.rotate(faceRot);
+  ctx.drawImage(taken ? getTakenSprite(world) : sprite.main, -box / 2, -box / 2, box, box);
+  if (sprite.front) ctx.drawImage(sprite.front, -box / 2, -box / 2, box, box);
+  // Detail reveals itself as the disc grows: full by ~190 px radius.
+  const detailAlpha = taken ? 0 : clamp01((radius - 80) / 110);
+  if (detailAlpha > 0.01) {
+    ctx.globalAlpha = effAlpha * detailAlpha;
+    ctx.drawImage(getDetailSprite(world), -box / 2, -box / 2, box, box);
+  }
   ctx.restore();
+  if (taken) {
+    // The wave's shadow lies on the star side of the disc — the side
+    // the wall came from — and for the first moments after a world is
+    // seen taken, a dark band sweeps across the face and settles.
+    // No explosion, no new damage: the world is simply behind the wall.
+    if (!takenFxAt.has(world.id)) takenFxAt.set(world.id, timeSec);
+    const fxAge = timeSec - takenFxAt.get(world.id);
+    const relX = -world.x;
+    const relY = -world.y;
+    const fA = Math.cos(ship.angle);
+    const fB = Math.sin(ship.angle);
+    const lat = relX * -fB + relY * fA;
+    const fwd = relX * fA + relY * fB;
+    const sAng = Math.atan2(-fwd * DEPTH_SQUEEZE, lat);
+    const sx = Math.cos(sAng);
+    const sy = Math.sin(sAng);
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, radius, 0, Math.PI * 2);
+    ctx.clip();
+    const shx = p.x + sx * radius * 0.55;
+    const shy = p.y + sy * radius * 0.55;
+    const shg = ctx.createRadialGradient(shx, shy, 0, shx, shy, radius * 1.25);
+    shg.addColorStop(0, 'rgba(6,4,10,0.55)');
+    shg.addColorStop(1, 'rgba(6,4,10,0)');
+    ctx.fillStyle = shg;
+    ctx.fillRect(p.x - radius, p.y - radius, radius * 2, radius * 2);
+    if (fxAge < 1.4) {
+      const k = fxAge / 1.4;
+      ctx.translate(p.x, p.y);
+      ctx.rotate(sAng);
+      const bx = -radius * 1.25 + k * radius * 2.5;
+      const bg = ctx.createLinearGradient(bx, 0, bx + radius * 0.55, 0);
+      bg.addColorStop(0, 'rgba(8,5,12,0)');
+      bg.addColorStop(0.5, `rgba(8,5,12,${0.5 * (1 - k)})`);
+      bg.addColorStop(1, 'rgba(8,5,12,0)');
+      ctx.fillStyle = bg;
+      ctx.fillRect(bx, -radius * 1.3, radius * 0.55, radius * 2.6);
+    }
+    ctx.restore();
+  }
   if (world.state === 'lit') {
     // A lit world carries a thin gold halo: it is saved, and it shows.
     ctx.save();
@@ -683,13 +1528,23 @@ function drawWorld(ctx, ship, world, showLabels, target, timeSec) {
     ctx.restore();
   }
   if (world.state === 'scanned') {
+    // The scanned mark: four cyan corner brackets. Segmented and
+    // angular on purpose — it must never read as a planet ring, the
+    // ship's ring, or the gold target diamond.
+    const br = radius + 12;
+    const arm = Math.max(9, Math.min(30, radius * 0.3));
     ctx.save();
     ctx.globalAlpha = 0.9;
     ctx.strokeStyle = '#46e0ff';
-    ctx.setLineDash([10, 8]);
-    ctx.lineWidth = 2;
+    ctx.lineWidth = 2.5;
     ctx.beginPath();
-    ctx.arc(p.x, p.y, radius + 6, 0, Math.PI * 2);
+    for (const [cx, cy, dx, dy] of [[-1, -1, 1, 1], [1, -1, -1, 1], [1, 1, -1, -1], [-1, 1, 1, -1]]) {
+      const x = p.x + cx * br * 0.72;
+      const y = p.y + cy * br * 0.72;
+      ctx.moveTo(x + dx * arm, y);
+      ctx.lineTo(x, y);
+      ctx.lineTo(x, y + dy * arm);
+    }
     ctx.stroke();
     ctx.restore();
   }
@@ -713,17 +1568,25 @@ function drawWorld(ctx, ship, world, showLabels, target, timeSec) {
   // Name label for worlds close enough to read — play screen only, so the
   // title and end screens keep their own text clean.
   if (showLabels && p.scale > 0.45 && radius > 26) {
-    const labelY = p.y - radius - (target && world === target ? 52 : 30);
-    // Never print a name where the top HUD panels would strike through it.
-    if (labelY < 136) return;
+    let labelY = p.y - radius - (target && world === target ? 52 : 30);
+    const onDisc = labelY < 136;
+    if (onDisc) labelY = p.y - radius * 0.52;
     ctx.save();
-    ctx.font = 'bold 15px monospace';
     ctx.textAlign = 'center';
+    const nameText = world.name.toUpperCase();
+    const subText = `${WORLD_TYPES[world.type].label} · ${world.ring}`;
+    if (onDisc) {
+      ctx.font = 'bold 15px monospace';
+      const w = Math.max(ctx.measureText(nameText).width, ctx.measureText(subText).width) + 18;
+      ctx.fillStyle = 'rgba(4,6,16,0.72)';
+      ctx.fillRect(p.x - w / 2, labelY - 14, w, 38);
+    }
+    ctx.font = 'bold 15px monospace';
     ctx.fillStyle = 'rgba(232,236,244,0.92)';
-    ctx.fillText(world.name.toUpperCase(), p.x, labelY);
+    ctx.fillText(nameText, p.x, labelY);
     ctx.font = '12px monospace';
     ctx.fillStyle = '#ffd98a';
-    ctx.fillText(`${WORLD_TYPES[world.type].label} · ${world.ring}`, p.x, labelY + 18);
+    ctx.fillText(subText, p.x, labelY + 18);
     ctx.restore();
   }
 }
@@ -818,18 +1681,52 @@ function drawSupernovaWall(ctx, ship, wall, timeSec) {
     ctx.fillRect(sx - r, sy - r, r * 2, r * 2);
   }
   // The burning body: continuous strokes, deep red out to bright core.
-  const band = (width, color) => {
-    ctx.strokeStyle = color;
-    ctx.lineWidth = Math.max(2, width * midScale);
+  // The front's face: a shaded shoulder on the side that faces the
+  // ship (away from the star), so the wall reads as a boundary with
+  // a body — a looming face — and not as a weightless line of light.
+  const shoulder = (h, color) => {
+    ctx.fillStyle = color;
     ctx.beginPath();
     ctx.moveTo(points[0].x, points[0].y);
     for (let i = 1; i < points.length; i += 1) ctx.lineTo(points[i].x, points[i].y);
-    ctx.stroke();
+    for (let i = points.length - 1; i >= 0; i -= 1) {
+      const p = points[i];
+      let dx = p.x - starP.x;
+      let dy = p.y - starP.y;
+      const dl = Math.hypot(dx, dy) || 1;
+      const hh = h * p.scale;
+      ctx.lineTo(p.x + (dx / dl) * hh, p.y + (dy / dl) * hh);
+    }
+    ctx.closePath();
+    ctx.fill();
   };
-  band(400, 'rgba(150,26,6,0.20)');
-  band(268, 'rgba(214,52,12,0.34)');
-  band(168, 'rgba(255,96,26,0.5)');
-  band(88, 'rgba(255,150,50,0.62)');
+  shoulder(190, 'rgba(120,26,7,0.13)');
+  shoulder(95, 'rgba(168,48,12,0.13)');
+  // The burning body, drawn segment by segment: each segment takes
+  // its width and strength from ITS OWN projected scale, so the
+  // parts of the front nearest the ship burn thickest and brightest
+  // while the far ends taper away — the projected curve reads as a
+  // curved front receding in depth, never a uniform laser line.
+  // (The outer bands keep the ~30% softer bloom of the Prompt 6
+  // polish; the narrow core keeps its full strength.)
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  const band = (width, rgb, baseAlpha) => {
+    for (let i = 1; i < points.length; i += 1) {
+      const p = points[i];
+      const rel = clamp01(0.3 + 0.85 * (p.scale / Math.max(0.05, midScale)));
+      ctx.strokeStyle = `rgba(${rgb},${(baseAlpha * rel).toFixed(3)})`;
+      ctx.lineWidth = Math.max(1.5, width * p.scale);
+      ctx.beginPath();
+      ctx.moveTo(points[i - 1].x, points[i - 1].y);
+      ctx.lineTo(p.x, p.y);
+      ctx.stroke();
+    }
+  };
+  band(400, '150,26,6', 0.13);
+  band(268, '214,52,12', 0.23);
+  band(168, '255,96,26', 0.42);
+  band(88, '255,150,50', 0.62);
   // Flame volume: layered blobs boiling along the edge, additive so the
   // colours stack into heat instead of sitting on top of each other.
   ctx.globalCompositeOperation = 'lighter';
@@ -841,7 +1738,7 @@ function drawSupernovaWall(ctx, ship, wall, timeSec) {
       ctx.drawImage(sprite, p.x - r, p.y - r * (0.8 + 0.3 * n), r * 2, r * 2);
     }
   };
-  blobLayer(2, flameBlobs[0], 150, 0.35, 1.7);
+  blobLayer(2, flameBlobs[0], 118, 0.35, 1.7);
   blobLayer(3, flameBlobs[1], 92, 0.45, 2.3);
   blobLayer(5, flameBlobs[2], 44, 0.5, 3.1);
   // Tongues: elongated flames licking away from the star, outward.
@@ -888,7 +1785,7 @@ function drawSupernovaWall(ctx, ship, wall, timeSec) {
     const urgency = 1 - countdown / 90;
     const grad = ctx.createRadialGradient(640, 360, 240, 640, 360, 720);
     grad.addColorStop(0, 'rgba(255,60,10,0)');
-    grad.addColorStop(1, `rgba(255,60,10,${0.28 * urgency})`);
+    grad.addColorStop(1, `rgba(255,60,10,${0.19 * urgency})`);
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, VIEW_W, VIEW_H);
   }
@@ -918,7 +1815,12 @@ function drawStar(ctx, ship, sector, showLabels) {
     ctx.font = 'bold 14px monospace';
     ctx.textAlign = 'center';
     ctx.fillStyle = 'rgba(255,233,168,0.95)';
-    ctx.fillText(sector.star.toUpperCase(), p.x, p.y - r - 14);
+    // The label normally rides above the disc; when that spot would
+    // crowd the fixed top-left HUD (the TARGET bar's zone), the label
+    // flips below the disc instead. Only the label moves.
+    const above = p.y - r - 14;
+    const labelY = above < 168 && p.x < 470 ? p.y + r + 22 : above;
+    ctx.fillText(sector.star.toUpperCase(), p.x, labelY);
     ctx.restore();
   }
 }
@@ -927,7 +1829,54 @@ function drawGate(ctx, ship, sector, timeSec, showLabels) {
   const gx = Math.cos(sector.gateAngle) * GATE_RADIUS;
   const gy = Math.sin(sector.gateAngle) * GATE_RADIUS;
   const p = projectToScreen(ship, gx, gy);
-  if (!p.visible) return;
+  const gateOffScreen = !p.visible || p.x < -40 || p.x > VIEW_W + 40 || p.y < -40 || p.y > VIEW_H + 40;
+  if (gateOffScreen) {
+    // The way out must stay readable even when the gate itself is off
+    // screen: a green edge chevron points along its true bearing —
+    // from the projection when the gate is ahead, from the bearing
+    // when it is behind the ship.
+    let dx;
+    let dy;
+    if (p.visible) {
+      dx = p.x - 640;
+      dy = p.y - 360;
+    } else {
+      const relX = gx - ship.x;
+      const relY = gy - ship.y;
+      const fA = Math.cos(ship.angle);
+      const fB = Math.sin(ship.angle);
+      const lat = relX * -fB + relY * fA;
+      const fwd = relX * fA + relY * fB;
+      dx = lat;
+      dy = -fwd * DEPTH_SQUEEZE;
+    }
+    const dl = Math.hypot(dx, dy) || 1;
+    dx /= dl; dy /= dl;
+    const ex = 640 + dx * 560;
+    let ey = 360 + dy * 290;
+    // Keep the chevron out of the top HUD band: if its edge point
+    // would land behind the banner/panels, it slides to just below
+    // them — the rotation still gives the gate's true bearing.
+    if (ey < 100) ey = 108;
+    ctx.save();
+    ctx.translate(ex, ey);
+    ctx.rotate(Math.atan2(dy, dx));
+    ctx.strokeStyle = '#46ff9a';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(-8, -10);
+    ctx.lineTo(8, 0);
+    ctx.lineTo(-8, 10);
+    ctx.stroke();
+    ctx.restore();
+    ctx.save();
+    ctx.font = 'bold 11px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#7dffb0';
+    ctx.fillText('ESCAPE GATE', ex, ey + (dy > 0.3 ? -20 : 26));
+    ctx.restore();
+    return;
+  }
   const r = Math.max(6, 130 * p.scale);
   const pulse = 0.75 + 0.25 * Math.sin(timeSec * 3);
   ctx.save();
@@ -963,430 +1912,436 @@ function drawGate(ctx, ship, sector, timeSec, showLabels) {
 }
 
 // --- The ship ---------------------------------------------------------------
-// LC-47 "PETA" from behind, big in the foreground: a panelled ark hull
-// with solar wings, a bridge spine, three engine bells and the glowing
-// archive ring around its waist. Every panel line and window is placed
-// by a seeded stream, so the ship is the same ship in every frame.
+// LC-47 "PETA", an industrial exploration ark seen from three-quarters
+// behind: bow receding up-left, stern and engines near at lower-right.
+// Built in its own axis frame (u along the hull toward the bow, v
+// across) and placed by ONE transform — anchor, banking, shake, axis —
+// so every part, the beam emitter included, moves as one ship. Hull
+// detail follows the hull: section seams ring the stations, seams run
+// along the taper, windows sit on the lit face. No random scatter.
+//
+// Tunable placement (Prompt 4): SHIP_TUNE.scale grows or shrinks the
+// whole ship around its anchor (SHIP_DRAW_X/Y in config.js); the axis
+// angle is the bow's screen direction. The projection is NOT touched.
 
-const shipDetail = (() => {
-  const rng = mulberry32(47047);
-  const panels = [];
-  for (let i = 0; i < 110; i += 1) {
-    panels.push({
-      x: range(rng, -228, 210), y: range(rng, -116, 66),
-      w: range(rng, 14, 48), h: range(rng, 8, 22),
-      tone: range(rng, -14, 16),
-    });
+const SHIP_AXIS = -2.85; // bow direction on screen: up and to the left
+const SHIP_TUNE = { scale: 0.80 };
+const RING_R = 94;
+const SHIP_BELLS = [
+  { v: -44, r: 20 },
+  { v: 20, r: 28 },
+  { v: 52, r: 22 },
+];
+
+// Hull radius at station u (bow-positive). The ring zone (-25..25) is
+// drawn by the ring passes, not by this profile.
+function hullRadiusAt(u) {
+  const stations = [[-150, 76], [-25, 82], [25, 80], [150, 42]];
+  for (let i = 0; i < stations.length - 1; i += 1) {
+    const [u0, r0] = stations[i];
+    const [u1, r1] = stations[i + 1];
+    if (u >= u0 && u <= u1) return r0 + (r1 - r0) * ((u - u0) / (u1 - u0));
   }
-  const windows = [];
-  for (let i = 0; i < 46; i += 1) {
-    windows.push({ x: range(rng, -205, 205), y: range(rng, -108, 58), warm: rng() < 0.72, s: range(rng, 1.4, 2.8) });
-  }
-  const rivets = [];
-  for (let i = 0; i < 70; i += 1) {
-    rivets.push({ x: range(rng, -232, 232), y: range(rng, -118, 74) });
-  }
-  return { panels, windows, rivets };
+  return u < 0 ? 78 : 42;
+}
+
+// The beam emitter's place in the ship's own frame, solved from the
+// approved screen point: on a straight pose it lands EXACTLY on
+// (SHIP_EMITTER_X, SHIP_EMITTER_Y). It is a sensor blister on the bow
+// hull's camera-facing surface, just past the ring.
+const EMITTER_LOCAL = (() => {
+  const ox = (SHIP_EMITTER_X - SHIP_DRAW_X) / SHIP_TUNE.scale;
+  const oy = (SHIP_EMITTER_Y - SHIP_DRAW_Y) / SHIP_TUNE.scale;
+  const c = Math.cos(-SHIP_AXIS);
+  const s = Math.sin(-SHIP_AXIS);
+  return { x: ox * c - oy * s, y: ox * s + oy * c };
 })();
 
-function drawShip(ctx, ship, harvest, timeSec) {
-  const x = SHIP_SCREEN_X;
-  const y = SHIP_SCREEN_Y;
+// Where the drawn emitter sits on screen right now — the same transform
+// drawShip applies (anchor, banking, harvest shake, axis), computed in
+// plain math so the beam can start from the emitter itself instead of a
+// fixed screen point that the ship would leave behind when it banks.
+export function shipEmitterScreen(ship, harvest, timeSec) {
+  const shake = harvest && harvest.channelWorld ? Math.sin(timeSec * 31) * 1.6 : 0;
+  const ca = Math.cos(SHIP_AXIS);
+  const sa = Math.sin(SHIP_AXIS);
+  const rx = (EMITTER_LOCAL.x * ca - EMITTER_LOCAL.y * sa) * SHIP_TUNE.scale + shake;
+  const ry = (EMITTER_LOCAL.x * sa + EMITTER_LOCAL.y * ca) * SHIP_TUNE.scale;
+  const cb = Math.cos(ship.banking);
+  const sb = Math.sin(ship.banking);
+  return {
+    x: SHIP_DRAW_X + rx * cb - ry * sb,
+    y: SHIP_DRAW_Y + rx * sb + ry * cb,
+  };
+}
+
+export function drawShip(ctx, ship, harvest, timeSec) {
   const flicker = ship.thrusting ? 0.78 + Math.random() * 0.45 : 0.3;
-  ctx.save();
-  ctx.translate(x, y);
   const shake = harvest.channelWorld ? Math.sin(timeSec * 31) * 1.6 : 0;
+  ctx.save();
+  ctx.translate(SHIP_DRAW_X, SHIP_DRAW_Y);
   ctx.rotate(ship.banking);
   ctx.translate(shake, 0);
-  ctx.scale(1.22, 1.22);
+  ctx.rotate(SHIP_AXIS);
+  ctx.scale(SHIP_TUNE.scale, SHIP_TUNE.scale);
 
-  // Ambient engine glow behind everything.
-  const glow = ctx.createRadialGradient(0, 80, 6, 0, 80, 230);
-  glow.addColorStop(0, ship.thrusting ? 'rgba(120,200,255,0.5)' : 'rgba(120,200,255,0.16)');
+  // -- Exhaust and engine glow (behind everything) ----------------------
+  const glow = ctx.createRadialGradient(-170, 0, 8, -170, 0, 190);
+  glow.addColorStop(0, ship.thrusting ? 'rgba(120,200,255,0.4)' : 'rgba(120,200,255,0.14)');
   glow.addColorStop(1, 'rgba(120,200,255,0)');
   ctx.fillStyle = glow;
-  ctx.fillRect(-260, -30, 520, 320);
-
-  // Exhaust plumes (behind the bells): a bright core inside a wide,
-  // soft cone, per the reference's engine glare.
-  const bells = [-150, 0, 150];
-  const bellY = (bx) => (bx === 0 ? 84 : 68);
-  for (const bx of bells) {
-    const by = bellY(bx);
-    const len = (ship.thrusting ? (bx === 0 ? 168 : 138) : 48) * flicker + 18;
-    const grad = ctx.createLinearGradient(0, by, 0, by + len);
-    grad.addColorStop(0, 'rgba(240,252,255,0.95)');
-    grad.addColorStop(0.22, 'rgba(130,210,255,0.7)');
-    grad.addColorStop(0.6, 'rgba(70,120,255,0.28)');
+  ctx.fillRect(-380, -200, 420, 400);
+  for (const bell of SHIP_BELLS) {
+    const len = (ship.thrusting ? 150 : 52) * flicker + 16;
+    const grad = ctx.createLinearGradient(-152, 0, -152 - len, 0);
+    grad.addColorStop(0, 'rgba(240,252,255,0.9)');
+    grad.addColorStop(0.25, 'rgba(130,210,255,0.6)');
     grad.addColorStop(1, 'rgba(70,120,255,0)');
     ctx.fillStyle = grad;
     ctx.beginPath();
-    ctx.moveTo(bx - 24, by);
-    ctx.lineTo(bx + 24, by);
-    ctx.lineTo(bx + 10, by + len);
-    ctx.lineTo(bx - 10, by + len);
+    ctx.moveTo(-152, bell.v - bell.r * 0.55);
+    ctx.lineTo(-152 - len, bell.v - bell.r * 0.28);
+    ctx.lineTo(-152 - len, bell.v + bell.r * 0.28);
+    ctx.lineTo(-152, bell.v + bell.r * 0.55);
     ctx.closePath();
     ctx.fill();
   }
 
-  // The bow section, beyond the ring: farther away, so narrower and
-  // dimmer — the ship's length reads in its taper.
-  const bowGrad = ctx.createLinearGradient(0, -240, 0, -160);
-  bowGrad.addColorStop(0, '#4a5872');
-  bowGrad.addColorStop(1, '#2c3750');
-  ctx.fillStyle = bowGrad;
-  ctx.beginPath();
-  ctx.moveTo(-88, -240);
-  ctx.lineTo(88, -240);
-  ctx.lineTo(152, -164);
-  ctx.lineTo(-152, -164);
-  ctx.closePath();
-  ctx.fill();
-  ctx.strokeStyle = 'rgba(10,16,30,0.6)';
-  ctx.lineWidth = 2;
-  ctx.stroke();
-  ctx.strokeStyle = 'rgba(190,205,235,0.3)';
-  ctx.lineWidth = 1.2;
-  for (const by of [-218, -196]) {
+  // -- Hull shading: one gradient across the hull's width, so every
+  // section disc shades as a cylinder — dark underside, lit top face.
+  const shade = ctx.createLinearGradient(0, -135, 0, 135);
+  shade.addColorStop(0, '#11182a');
+  shade.addColorStop(0.3, '#333f59');
+  shade.addColorStop(0.55, '#71829f');
+  shade.addColorStop(0.8, '#c3d0e4');
+  shade.addColorStop(1, '#e9eff9');
+  const disc = (u, r, fill) => {
+    ctx.fillStyle = fill || shade;
     ctx.beginPath();
-    ctx.moveTo(-120 + (by + 240) * 0.9, by);
-    ctx.lineTo(120 - (by + 240) * 0.9, by);
+    ctx.ellipse(u, 0, r * 0.55, r, 0, 0, Math.PI * 2);
+    ctx.fill();
+  };
+
+  // -- Hull sections are drawn as slabs between stations, shaded by
+  // the one across-hull gradient, so the surface reads as a continuous
+  // cylinder; full discs are kept only for the caps and faces.
+  const slab = (u0, u1, fill) => {
+    ctx.fillStyle = fill || shade;
+    ctx.beginPath();
+    ctx.moveTo(u0, -hullRadiusAt(u0));
+    ctx.lineTo(u1, -hullRadiusAt(u1));
+    ctx.lineTo(u1, hullRadiusAt(u1));
+    ctx.lineTo(u0, hullRadiusAt(u0));
+    ctx.closePath();
+    ctx.fill();
+  };
+
+  // -- Bow section (far): slabs, bow first, the taper reads as length.
+  for (let u = 148; u >= 36; u -= 8) slab(u, u - 8);
+  // Section seams ring the hull at their stations.
+  ctx.strokeStyle = 'rgba(10,16,30,0.4)';
+  ctx.lineWidth = 1.6;
+  for (const u of [126, 102, 72, 42]) {
+    const r = hullRadiusAt(u);
+    ctx.beginPath();
+    ctx.ellipse(u, 0, r * 0.55, r, 0, 0, Math.PI * 2);
     ctx.stroke();
   }
-  // Bow panels and a sensor dish, so the far section is machinery too.
-  ctx.save();
-  ctx.beginPath();
-  ctx.moveTo(-88, -240);
-  ctx.lineTo(88, -240);
-  ctx.lineTo(152, -164);
-  ctx.lineTo(-152, -164);
-  ctx.closePath();
-  ctx.clip();
-  const bowRng = mulberry32(9182);
-  for (let i = 0; i < 22; i += 1) {
-    const px = range(bowRng, -140, 120);
-    const py = range(bowRng, -236, -176);
-    const pw = range(bowRng, 12, 34);
-    const ph = range(bowRng, 6, 14);
-    ctx.fillStyle = bowRng() < 0.5 ? 'rgba(214,226,248,0.07)' : 'rgba(4,8,18,0.12)';
-    ctx.fillRect(px, py, pw, ph);
-    ctx.strokeStyle = 'rgba(10,16,30,0.35)';
-    ctx.lineWidth = 1;
-    ctx.strokeRect(px, py, pw, ph);
+  // Longitudinal seams follow the taper.
+  ctx.strokeStyle = 'rgba(10,16,30,0.3)';
+  ctx.lineWidth = 1.2;
+  for (const f of [0.55, -0.55]) {
+    ctx.beginPath();
+    for (let u = 32; u <= 180; u += 12) {
+      const y = hullRadiusAt(u) * f;
+      if (u === 32) ctx.moveTo(u, y);
+      else ctx.lineTo(u, y);
+    }
+    ctx.stroke();
   }
-  ctx.restore();
-  ctx.fillStyle = '#5a6c8f';
+  // Nose cap and its small sensor dome.
+  disc(152, 40);
+  ctx.fillStyle = '#aebdd6';
   ctx.beginPath();
-  ctx.ellipse(-104, -232, 12, 6, 0.5, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.strokeStyle = '#8fa4c8';
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(-104, -226);
-  ctx.lineTo(-104, -214);
-  ctx.stroke();
-
-  // Bridge tower on the bow: a squat block with a wraparound lit window
-  // band, a dome and a mast — the reference's control tower.
-  ctx.fillStyle = '#39496a';
-  ctx.beginPath();
-  ctx.moveTo(-40, -240);
-  ctx.lineTo(40, -240);
-  ctx.lineTo(52, -262);
-  ctx.lineTo(-52, -262);
-  ctx.closePath();
+  ctx.ellipse(158, 0, 9, 24, 0, 0, Math.PI * 2);
   ctx.fill();
   ctx.fillStyle = '#ffd9a0';
-  ctx.fillRect(-48, -258, 96, 8);
-  ctx.fillStyle = 'rgba(70,20,10,0.85)';
-  for (let wx = -44; wx <= 40; wx += 12) ctx.fillRect(wx, -258, 3, 8);
-  ctx.fillStyle = '#2c3850';
   ctx.beginPath();
-  ctx.arc(0, -262, 13, Math.PI, 0);
+  ctx.arc(162, 0, 3, 0, Math.PI * 2);
   ctx.fill();
-  ctx.strokeStyle = '#8fa4c8';
-  ctx.lineWidth = 2.6;
+
+  // -- The archive ring: a structural section of the hull, wider than
+  // the stern. Back pass first: the band and its stern-side face.
+  for (let u = 24; u >= -24; u -= 6) disc(u, RING_R, '#14424e');
+  ctx.fillStyle = '#0a141c';
   ctx.beginPath();
-  ctx.moveTo(0, -272);
-  ctx.lineTo(0, -288);
+  ctx.ellipse(-24, 0, RING_R * 0.55, RING_R, 0, 0, Math.PI * 2);
+  ctx.fill();
+  // The hull itself passes through the ring: its cross-section fills
+  // the face's centre in hull shading, so the glowing part reads as a
+  // structural band around the hull — never an open hole.
+  disc(-24, 88);
+  ctx.strokeStyle = 'rgba(10,16,30,0.45)';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.ellipse(-24, 0, 88 * 0.55, 88, 0, 0, Math.PI * 2);
   ctx.stroke();
-  ctx.fillStyle = 'rgba(255,90,74,0.95)';
-  ctx.beginPath();
-  ctx.arc(0, -290, 2.6, 0, Math.PI * 2);
-  ctx.fill();
-
-  // THE ARCHIVE RING: a glowing cyan section of the hull itself, wider
-  // than the stern — the ship's identity, per the reference. Drawn whole
-  // here; the stern hull below covers its lower band, and its near rim
-  // is redrawn over the hull afterwards.
-  const ringCY = -138;
-  const ringRX = 248;
-  const ringRY = 60;
-  const drawRingBand = () => {
-    ctx.save();
-    // The band's lower edge, offset down: the ring has thickness, it is
-    // a section of hull, not a line drawn on the sky.
-    ctx.strokeStyle = '#0d2027';
-    ctx.lineWidth = 21;
+  // Struts tie the band to the hull section.
+  ctx.strokeStyle = '#5a6c8f';
+  ctx.lineWidth = 5;
+  for (const a of [0.5, 1.6, 2.7, 3.6, 4.7, 5.8]) {
+    const c = Math.cos(a);
+    const sn = Math.sin(a);
     ctx.beginPath();
-    ctx.ellipse(0, ringCY + 10, ringRX, ringRY, 0, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.strokeStyle = 'rgba(70,224,255,0.16)';
-    ctx.lineWidth = 30;
-    ctx.beginPath();
-    ctx.ellipse(0, ringCY, ringRX, ringRY, 0, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.strokeStyle = '#12333d';
-    ctx.lineWidth = 21;
-    ctx.beginPath();
-    ctx.ellipse(0, ringCY, ringRX, ringRY, 0, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.strokeStyle = 'rgba(70,224,255,0.75)';
-    ctx.lineWidth = 12;
-    ctx.beginPath();
-    ctx.ellipse(0, ringCY, ringRX, ringRY, 0, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.strokeStyle = '#b8f6ff';
-    ctx.lineWidth = 4.5;
-    ctx.beginPath();
-    ctx.ellipse(0, ringCY, ringRX, ringRY, 0, 0, Math.PI * 2);
-    ctx.stroke();
-    // Inner structure: a second, thinner lit ellipse and radial ticks,
-    // the ring's machinery showing through its own light.
-    ctx.strokeStyle = 'rgba(70,224,255,0.5)';
-    ctx.lineWidth = 2.4;
-    ctx.beginPath();
-    ctx.ellipse(0, ringCY, ringRX * 0.88, ringRY * 0.8, 0, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.strokeStyle = 'rgba(190,250,255,0.55)';
-    ctx.lineWidth = 2;
-    for (let k = 0; k < 36; k += 1) {
-      const a = (k / 36) * Math.PI * 2;
-      const c = Math.cos(a);
-      const s = Math.sin(a);
-      ctx.beginPath();
-      ctx.moveTo(c * ringRX * 0.9, ringCY + s * ringRY * 0.9);
-      ctx.lineTo(c * ringRX * 1.02, ringCY + s * ringRY * 1.02);
-      ctx.stroke();
-    }
-    ctx.restore();
-  };
-  drawRingBand();
-
-  // Stern hull: the great cylinder's rear, panel-banded, bells below.
-  const hullPath = () => {
-    ctx.beginPath();
-    ctx.moveTo(-238, -96);
-    ctx.quadraticCurveTo(0, -128, 238, -96);
-    ctx.lineTo(246, 8);
-    ctx.quadraticCurveTo(240, 58, 186, 74);
-    ctx.lineTo(186, 86);
-    ctx.lineTo(-186, 86);
-    ctx.lineTo(-186, 74);
-    ctx.quadraticCurveTo(-240, 58, -246, 8);
-    ctx.closePath();
-  };
-  const hullGrad = ctx.createLinearGradient(0, -128, 0, 88);
-  hullGrad.addColorStop(0, '#7d8db1');
-  hullGrad.addColorStop(0.35, '#4c5a78');
-  hullGrad.addColorStop(0.7, '#2c3750');
-  hullGrad.addColorStop(1, '#171f31');
-  ctx.fillStyle = hullGrad;
-  hullPath();
-  ctx.fill();
-
-  // Inside the hull clip: greebles, curved wrap-around panel bands,
-  // shading, rim light, windows, rivets.
-  ctx.save();
-  hullPath();
-  ctx.clip();
-  for (const p of shipDetail.panels) {
-    const t = p.tone;
-    ctx.fillStyle = t >= 0
-      ? `rgba(214,226,248,${0.07 + t * 0.009})`
-      : `rgba(4,8,18,${0.08 + (-t) * 0.01})`;
-    ctx.fillRect(p.x, p.y, p.w, p.h);
-    ctx.strokeStyle = 'rgba(10,16,30,0.35)';
-    ctx.lineWidth = 1;
-    ctx.strokeRect(p.x, p.y, p.w, p.h);
-  }
-  // Curved bands: the cylinder's wrap lines, bowing toward the viewer.
-  for (const by of [-72, -34, 4, 42]) {
-    ctx.strokeStyle = 'rgba(10,16,30,0.62)';
-    ctx.lineWidth = 2.4;
-    ctx.beginPath();
-    ctx.ellipse(0, by - 118, 252, 118, 0, Math.PI * 0.18, Math.PI * 0.82);
-    ctx.stroke();
-    ctx.strokeStyle = 'rgba(220,232,255,0.26)';
-    ctx.lineWidth = 1.1;
-    ctx.beginPath();
-    ctx.ellipse(0, by - 115.5, 252, 118, 0, Math.PI * 0.18, Math.PI * 0.82);
+    ctx.moveTo(-24 + c * 88 * 0.55, sn * 88);
+    ctx.lineTo(-24 + c * RING_R * 0.55, sn * RING_R);
     ctx.stroke();
   }
-  const deck = ctx.createLinearGradient(0, -128, 0, 88);
-  deck.addColorStop(0, 'rgba(255,240,210,0.14)');
-  deck.addColorStop(0.45, 'rgba(255,240,210,0)');
-  deck.addColorStop(1, 'rgba(2,4,10,0.4)');
-  ctx.fillStyle = deck;
-  ctx.fillRect(-250, -130, 500, 220);
-  const rim = ctx.createLinearGradient(-250, 0, 250, 0);
-  rim.addColorStop(0, 'rgba(110,170,255,0.12)');
-  rim.addColorStop(0.5, 'rgba(0,0,0,0)');
-  rim.addColorStop(1, 'rgba(255,140,60,0.16)');
-  ctx.fillStyle = rim;
-  ctx.fillRect(-250, -130, 500, 220);
-  for (const wdw of shipDetail.windows) {
-    ctx.fillStyle = wdw.warm ? 'rgba(255,196,110,0.85)' : 'rgba(160,220,255,0.8)';
-    ctx.fillRect(wdw.x, wdw.y, wdw.s, wdw.s);
+  for (const [rr, wd, col] of [[91, 3.6, '#19e8dc']]) {
+    ctx.strokeStyle = col;
+    ctx.lineWidth = wd;
+    ctx.beginPath();
+    ctx.ellipse(-24, 0, rr * 0.55, rr, 0, 0, Math.PI * 2);
+    ctx.stroke();
   }
-  ctx.fillStyle = 'rgba(8,12,24,0.5)';
-  for (const rv of shipDetail.rivets) ctx.fillRect(rv.x, rv.y, 2, 2);
-  ctx.restore();
+  // Ticks around the ring face: structure, not decoration.
+  ctx.strokeStyle = 'rgba(140,240,235,0.6)';
+  ctx.lineWidth = 2;
+  for (let i = 0; i < 24; i += 1) {
+    const a = (i / 24) * Math.PI * 2;
+    const c = Math.cos(a);
+    const s = Math.sin(a);
+    ctx.beginPath();
+    ctx.moveTo(-24 + c * RING_R * 0.55, s * RING_R);
+    ctx.lineTo(-24 + c * (RING_R + 7) * 0.55, s * (RING_R + 7));
+    ctx.stroke();
+  }
 
-  hullPath();
-  ctx.strokeStyle = '#0a0f1e';
-  ctx.lineWidth = 3;
-  ctx.stroke();
-  // Gold trim line along the stern's lower deck.
-  ctx.strokeStyle = 'rgba(224,178,84,0.7)';
+  // -- Stern section: slabs from the ring to the face.
+  for (let u = -28; u >= -140; u -= 8) slab(u, u - 8);
+  const faceGrad = ctx.createLinearGradient(0, -76, 0, 76);
+  faceGrad.addColorStop(0, '#39415a');
+  faceGrad.addColorStop(1, '#161b29');
+  disc(-150, 76, faceGrad);
+  // Keel line and amber rim lights on the face.
+  ctx.strokeStyle = 'rgba(190,205,235,0.25)';
   ctx.lineWidth = 2;
   ctx.beginPath();
-  ctx.moveTo(-186, 84);
-  ctx.lineTo(186, 84);
+  ctx.moveTo(-150, -58);
+  ctx.lineTo(-150, 58);
   ctx.stroke();
+  ctx.fillStyle = '#ffb14e';
+  for (const v of [-70, 70]) {
+    ctx.beginPath();
+    ctx.arc(-150, v, 2.6, 0, Math.PI * 2);
+    ctx.fill();
+  }
 
-  // The ring's near rim over the stern's top edge: the glow continues
-  // across the hull, so ring and hull read as one machine.
+  // -- Radiators: finned panels on the stern hull's flanks, the larger
+  // on the camera side.
+  const radiator = (pts, tone) => {
+    ctx.fillStyle = tone;
+    ctx.beginPath();
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < pts.length; i += 1) ctx.lineTo(pts[i][0], pts[i][1]);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(230,150,120,0.5)';
+    ctx.lineWidth = 1.4;
+    for (let i = 1; i <= 4; i += 1) {
+      const t = i / 5;
+      ctx.beginPath();
+      ctx.moveTo(pts[0][0] + (pts[3][0] - pts[0][0]) * t, pts[0][1] + (pts[3][1] - pts[0][1]) * t);
+      ctx.lineTo(pts[1][0] + (pts[2][0] - pts[1][0]) * t, pts[1][1] + (pts[2][1] - pts[1][1]) * t);
+      ctx.stroke();
+    }
+  };
+  radiator([[-142, 78], [-102, 84], [-98, 138], [-138, 132]], '#4a2320');
+  radiator([[-140, -76], [-104, -82], [-108, -116], [-142, -112]], '#3a1c18');
+
+  // -- The ring's near rim, redrawn over the stern hull's root: the
+  // hull passes THROUGH the ring. Clipped to the stern side of the
+  // ring's face plane.
   ctx.save();
   ctx.beginPath();
-  ctx.rect(-260, ringCY, 520, ringRY + 26);
+  ctx.rect(-420, -220, 396, 440);
   ctx.clip();
-  ctx.strokeStyle = 'rgba(70,224,255,0.28)';
-  ctx.lineWidth = 15;
-  ctx.beginPath();
-  ctx.ellipse(0, ringCY, ringRX, ringRY, 0, 0, Math.PI * 2);
-  ctx.stroke();
-  ctx.strokeStyle = '#46e0ff';
-  ctx.lineWidth = 6;
-  ctx.beginPath();
-  ctx.ellipse(0, ringCY, ringRX, ringRY, 0, 0, Math.PI * 2);
-  ctx.stroke();
-  ctx.strokeStyle = '#c8f8ff';
-  ctx.lineWidth = 2.4;
-  ctx.beginPath();
-  ctx.ellipse(0, ringCY, ringRX, ringRY, 0, 0, Math.PI * 2);
-  ctx.stroke();
-  // Gold record nodes riding the near rim.
-  ctx.fillStyle = '#ffd65a';
-  for (let k = 0; k < 7; k += 1) {
-    const a = (k / 6) * Math.PI;
+  for (const [rr, wd, col] of [[RING_R, 15, 'rgba(70,224,255,0.22)'], [RING_R, 7, '#19e8dc'], [86, 3, '#bffcff']]) {
+    ctx.strokeStyle = col;
+    ctx.lineWidth = wd;
     ctx.beginPath();
-    ctx.arc(Math.cos(a) * ringRX, ringCY + Math.sin(a) * ringRY, 3.6, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.ellipse(-24, 0, rr * 0.55, rr, 0, 0, Math.PI * 2);
+    ctx.stroke();
   }
   ctx.restore();
-
-  // Sensor dishes on the stern deck (from the three-quarter reference).
-  for (const sx of [-196, 196]) {
-    ctx.strokeStyle = '#8fa4c8';
-    ctx.lineWidth = 2.4;
+  // Amber marker lights at the ring's widest points.
+  ctx.fillStyle = '#ffb14e';
+  for (const v of [-RING_R, RING_R]) {
     ctx.beginPath();
-    ctx.moveTo(sx, -96);
-    ctx.lineTo(sx, -112);
-    ctx.stroke();
-    ctx.fillStyle = '#5a6c8f';
-    ctx.beginPath();
-    ctx.ellipse(sx, -116, 13, 6.5, sx < 0 ? 0.5 : -0.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(200,215,245,0.5)';
-    ctx.lineWidth = 1.2;
-    ctx.stroke();
-  }
-  // Small finlets at the stern's flanks.
-  for (const side of [-1, 1]) {
-    ctx.fillStyle = '#232f49';
-    ctx.beginPath();
-    ctx.moveTo(side * 240, -6);
-    ctx.lineTo(side * 272, 16);
-    ctx.lineTo(side * 242, 30);
-    ctx.closePath();
-    ctx.fill();
-    ctx.fillStyle = side < 0 ? '#ff5a4a' : '#46ff9a';
-    ctx.beginPath();
-    ctx.arc(side * 268, 15, 3.2, 0, Math.PI * 2);
+    ctx.arc(-24, v, 3, 0, Math.PI * 2);
     ctx.fill();
   }
 
-  // Engine bells: three great nozzles with metallic rims, an orange
-  // accent ring, and throats that blaze white-blue.
-  for (const bx of bells) {
-    const by = bellY(bx);
-    const w = bx === 0 ? 40 : 36;
-    ctx.fillStyle = '#0a0e1a';
+  // -- Control tower on the stern hull, just behind the ring: a tapered
+  // block, a lit window band, a dome and a comms antenna.
+  const towerGrad = ctx.createLinearGradient(0, 60, 0, 135);
+  towerGrad.addColorStop(0, '#232f49');
+  towerGrad.addColorStop(1, '#54678c');
+  ctx.fillStyle = towerGrad;
+  ctx.beginPath();
+  ctx.moveTo(-126, 60);
+  ctx.lineTo(-80, 60);
+  ctx.lineTo(-88, 112);
+  ctx.lineTo(-118, 112);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = '#5a6c8f';
+  ctx.fillRect(-120, 110, 36, 6);
+  ctx.fillStyle = '#ffd9a0';
+  ctx.fillRect(-116, 94, 28, 7);
+  ctx.fillStyle = 'rgba(70,20,10,0.85)';
+  for (let wx = -114; wx <= -92; wx += 7) ctx.fillRect(wx, 94, 2.6, 7);
+  ctx.fillStyle = '#2c3850';
+  ctx.beginPath();
+  ctx.arc(-102, 116, 9, Math.PI, 0);
+  ctx.fill();
+  ctx.strokeStyle = '#8fa4c8';
+  ctx.lineWidth = 2.2;
+  ctx.beginPath();
+  ctx.moveTo(-102, 116);
+  ctx.lineTo(-102, 142);
+  ctx.stroke();
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath();
+  ctx.arc(-102, 144, 2.4, 0, Math.PI * 2);
+  ctx.fill();
+
+  // -- Lit windows on the hull's camera face, placed on the surface.
+  ctx.fillStyle = 'rgba(255,217,160,0.9)';
+  for (const [u, v] of [[95, 35], [120, 32], [-60, 40], [-100, 30], [55, 48]]) {
+    ctx.fillRect(u, v, 4.4, 3);
+  }
+
+  // -- The beam emitter: a sensor blister on the bow hull's face, at
+  // EMITTER_LOCAL — by construction exactly on (600, 490) in a straight
+  // pose, and part of this transform when the ship banks.
+  const pylonBase = hullRadiusAt(EMITTER_LOCAL.x) - 4;
+  ctx.fillStyle = '#39496a';
+  ctx.beginPath();
+  ctx.moveTo(EMITTER_LOCAL.x - 5, pylonBase);
+  ctx.lineTo(EMITTER_LOCAL.x + 5, pylonBase);
+  ctx.lineTo(EMITTER_LOCAL.x + 2.4, EMITTER_LOCAL.y);
+  ctx.lineTo(EMITTER_LOCAL.x - 2.4, EMITTER_LOCAL.y);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = '#39496a';
+  ctx.lineWidth = 2.6;
+  ctx.beginPath();
+  ctx.moveTo(EMITTER_LOCAL.x - 11, EMITTER_LOCAL.y - 14);
+  ctx.lineTo(EMITTER_LOCAL.x + 11, EMITTER_LOCAL.y - 14);
+  ctx.stroke();
+  ctx.fillStyle = '#2c3850';
+  ctx.beginPath();
+  ctx.arc(EMITTER_LOCAL.x, EMITTER_LOCAL.y, 9, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#8fa4c8';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  const eg = ctx.createRadialGradient(EMITTER_LOCAL.x, EMITTER_LOCAL.y, 0.6, EMITTER_LOCAL.x, EMITTER_LOCAL.y, 6);
+  eg.addColorStop(0, '#fff3c4');
+  eg.addColorStop(1, '#ffb14e');
+  ctx.fillStyle = eg;
+  ctx.beginPath();
+  ctx.arc(EMITTER_LOCAL.x, EMITTER_LOCAL.y, 6, 0, Math.PI * 2);
+  ctx.fill();
+
+  // -- Engine bells on the stern face: a triangle of three, dark
+  // housings, metal lips, white-blue cores.
+  for (const bell of SHIP_BELLS) {
     ctx.beginPath();
-    ctx.moveTo(bx - w * 0.66, by - 26);
-    ctx.lineTo(bx + w * 0.66, by - 26);
-    ctx.lineTo(bx + w, by + 4);
-    ctx.lineTo(bx - w, by + 4);
-    ctx.closePath();
+    ctx.ellipse(-152, bell.v, bell.r * 0.62, bell.r, 0, 0, Math.PI * 2);
+    ctx.fillStyle = '#14161f';
     ctx.fill();
-    ctx.strokeStyle = 'rgba(190,205,235,0.65)';
-    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#8f8b81';
+    ctx.lineWidth = 2.6;
     ctx.stroke();
-    ctx.strokeStyle = 'rgba(255,130,50,0.8)';
-    ctx.lineWidth = 3;
+    const core = ctx.createRadialGradient(-153, bell.v, 1, -152, bell.v, bell.r * 0.62);
+    core.addColorStop(0, '#ffffff');
+    core.addColorStop(0.5, '#cfeaff');
+    core.addColorStop(1, 'rgba(80,140,255,0)');
     ctx.beginPath();
-    ctx.moveTo(bx - w * 0.94, by - 2);
-    ctx.lineTo(bx + w * 0.94, by - 2);
-    ctx.stroke();
-    const throat = ctx.createRadialGradient(bx, by, 1, bx, by, w * 0.85);
-    throat.addColorStop(0, '#ffffff');
-    throat.addColorStop(0.4, '#c4ecff');
-    throat.addColorStop(0.75, 'rgba(96,170,255,0.55)');
-    throat.addColorStop(1, 'rgba(70,150,255,0.05)');
-    ctx.fillStyle = throat;
-    ctx.beginPath();
-    ctx.ellipse(bx, by, w * 0.85, 10, 0, 0, Math.PI * 2);
+    ctx.ellipse(-152, bell.v, bell.r * 0.42, bell.r * 0.64, 0, 0, Math.PI * 2);
+    ctx.fillStyle = core;
     ctx.fill();
   }
 
-  // Harvest emitter, raised on the tower while the beam works.
-  if (harvest.channelWorld) {
-    ctx.strokeStyle = '#ffd65a';
-    ctx.lineWidth = 4;
-    ctx.beginPath();
-    ctx.moveTo(0, -288);
-    ctx.lineTo(0, -308);
-    ctx.stroke();
-    ctx.fillStyle = '#ffd65a';
-    ctx.beginPath();
-    ctx.arc(0, -310, 6, 0, Math.PI * 2);
-    ctx.fill();
-  }
   ctx.restore();
 }
-
 
 // --- Beams ------------------------------------------------------------------
 
 function drawBeams(ctx, ship, harvest, timeSec) {
   const target = harvest.target;
-  if (target && target.state !== 'lit' && target.state !== 'taken') {
+  // The scan EFFECT is visual only and obeys the same reach as the scan
+  // itself: beyond SCAN_RADIUS there is no pulse and no dashed line,
+  // however far the current target sits. The scan rule is untouched.
+  const targetDist = target ? Math.hypot(target.x - ship.x, target.y - ship.y) : Infinity;
+  if (target && target.state === 'unvisited' && targetDist <= SCAN_RADIUS) {
     const p = projectToScreen(ship, target.x, target.y);
     if (p.visible) {
-      // Scan ring: cyan circles expanding from the ship toward the world.
-      const pulse = (timeSec * 0.9) % 1;
+      // The scan runs from the ship's visible sensor to the target's
+      // actual surface: a cyan beam to the near limb, then a short
+      // sweep that travels over the face. No circle around the ship —
+      // the effect lives on the planet, where the scan happens.
+      const e = shipEmitterScreen(ship, harvest, timeSec);
+      const discR = PLANET_RADIUS[target.type] * p.scale;
+      let dx = e.x - p.x;
+      let dy = e.y - p.y;
+      const dl = Math.hypot(dx, dy) || 1;
+      dx /= dl; dy /= dl;
+      const cxp = p.x + dx * discR * 0.94;
+      const cyp = p.y + dy * discR * 0.94;
       ctx.save();
-      ctx.strokeStyle = `rgba(70,224,255,${0.9 - pulse * 0.6})`;
-      ctx.lineWidth = 3;
+      ctx.strokeStyle = 'rgba(70,224,255,0.3)';
+      ctx.lineWidth = 10;
       ctx.beginPath();
-      ctx.arc(SHIP_SCREEN_X, SHIP_SCREEN_Y, 40 + pulse * 260, 0, Math.PI * 2);
+      ctx.moveTo(e.x, e.y);
+      ctx.lineTo(cxp, cyp);
       ctx.stroke();
-      ctx.strokeStyle = 'rgba(70,224,255,0.5)';
-      ctx.setLineDash([8, 8]);
+      ctx.strokeStyle = 'rgba(120,235,255,0.95)';
+      ctx.lineWidth = 3.5;
       ctx.beginPath();
-      ctx.moveTo(SHIP_SCREEN_X, SHIP_SCREEN_Y);
-      ctx.lineTo(p.x, p.y);
+      ctx.moveTo(e.x, e.y);
+      ctx.lineTo(cxp, cyp);
+      ctx.stroke();
+      const ig = ctx.createRadialGradient(cxp, cyp, 0, cxp, cyp, 24);
+      ig.addColorStop(0, 'rgba(170,245,255,0.9)');
+      ig.addColorStop(1, 'rgba(70,224,255,0)');
+      ctx.fillStyle = ig;
+      ctx.beginPath();
+      ctx.arc(cxp, cyp, 24, 0, Math.PI * 2);
+      ctx.fill();
+      // Surface sweep: segmented arcs bloom from the contact point
+      // across the face, clipped to the disc, plus one dashed contour
+      // being traced around the face. Both stay ON the planet.
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, discR, 0, Math.PI * 2);
+      ctx.clip();
+      const mid = Math.atan2(p.y - cyp, p.x - cxp);
+      for (let k = 0; k < 2; k += 1) {
+        const ph = ((timeSec * 0.55 + k * 0.5) % 1);
+        ctx.strokeStyle = `rgba(70,224,255,${0.85 * (1 - ph)})`;
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(cxp, cyp, 6 + ph * discR * 1.6, mid - 1.15, mid + 1.15);
+        ctx.stroke();
+      }
+      ctx.strokeStyle = 'rgba(70,224,255,0.5)';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([10, 7]);
+      ctx.lineDashOffset = -timeSec * 24;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, discR * 0.6, 0, Math.PI * 2);
       ctx.stroke();
       ctx.restore();
     }
@@ -1397,34 +2352,59 @@ function drawBeams(ctx, ship, harvest, timeSec) {
     if (p.visible) {
       // Harvest beam: gold, thick at the ship, striking the planet's face
       // off-centre so the streak reads long and diagonal, never a stub.
-      const pr = PLANET_RADIUS[world.ring] * p.scale;
-      const tx = p.x - pr * 0.42;
-      const ty = p.y - pr * 0.55;
+      // Deliberately keyed to the RING, not the type: the harvest
+      // effect's geometry (beam contact, progress ring) keeps its
+      // post-Prompt-4 values — the planet stage changed the disc,
+      // not the effects (Denny's ruling on the Prompt 5 boundary).
+      const pr = EFFECT_RADIUS[world.ring] * p.scale;
+      // Contact point per the approved design: in harvest range the
+      // beam strikes the face point toward the ship, offset
+      // (-0.35r, +0.18r); farther out it opens to (-0.42r, +0.55r),
+      // blended by forward distance so the point never jumps.
+      const blend = Math.min(1, Math.max(0, (p.forward - 300) / 150));
+      const tx = p.x + (-0.35 + (-0.42 + 0.35) * blend) * pr;
+      const ty = p.y + (0.18 + (0.55 - 0.18) * blend) * pr;
       const wobble = Math.sin(timeSec * 17) * 3;
+      const e = shipEmitterScreen(ship, harvest, timeSec);
       ctx.save();
+      // A dark under-stroke keeps the gold readable on bright faces
+      // (lava fields, flame light) without moving the beam: same
+      // origin, same contact, same width family.
+      ctx.strokeStyle = 'rgba(24,12,0,0.4)';
+      ctx.lineWidth = 21;
+      ctx.beginPath();
+      ctx.moveTo(e.x + wobble, e.y);
+      ctx.lineTo(tx, ty);
+      ctx.stroke();
       ctx.strokeStyle = 'rgba(255,214,90,0.32)';
       ctx.lineWidth = 16;
       ctx.beginPath();
-      ctx.moveTo(SHIP_SCREEN_X + wobble, SHIP_SCREEN_Y - 60);
+      ctx.moveTo(e.x + wobble, e.y);
       ctx.lineTo(tx, ty);
       ctx.stroke();
       ctx.strokeStyle = '#ffd65a';
       ctx.lineWidth = 4;
       ctx.beginPath();
-      ctx.moveTo(SHIP_SCREEN_X + wobble, SHIP_SCREEN_Y - 60);
+      ctx.moveTo(e.x + wobble, e.y);
       ctx.lineTo(tx, ty);
       ctx.stroke();
       // Pay rides the beam home: gold motes climbing from planet to ship.
       for (let k = 0; k < 5; k += 1) {
         const t = ((timeSec * 0.7 + k / 5) % 1);
-        const mx = tx + (SHIP_SCREEN_X - tx) * t;
-        const my = ty + (SHIP_SCREEN_Y - 60 - ty) * t;
+        const mx = tx + (e.x - tx) * t;
+        const my = ty + (e.y - ty) * t;
         ctx.fillStyle = `rgba(255,214,90,${0.9 - t * 0.5})`;
         ctx.beginPath();
         ctx.arc(mx, my, 4 - t * 2, 0, Math.PI * 2);
         ctx.fill();
       }
-      // Channel progress ring on the world.
+      // Channel progress ring on the world, with the same dark
+      // under-stroke so the arc reads against bright backgrounds.
+      ctx.strokeStyle = 'rgba(24,12,0,0.45)';
+      ctx.lineWidth = 11;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, pr + 14, -Math.PI / 2, -Math.PI / 2 + harvest.channelProgress * Math.PI * 2);
+      ctx.stroke();
       ctx.strokeStyle = '#ffd65a';
       ctx.lineWidth = 6;
       ctx.beginPath();
@@ -1474,7 +2454,7 @@ export function renderFrame(ctx, game, dt, timeSec) {
     return db - da;
   });
   for (const world of sorted) drawWorld(ctx, ship, world, playScreen, target, timeSec);
-  drawDebris(ctx, ship, dt);
+  drawDebris(ctx, ship, dt, game);
   if (playScreen) drawBeams(ctx, ship, harvest, timeSec);
   drawShip(ctx, ship, harvest, timeSec);
 

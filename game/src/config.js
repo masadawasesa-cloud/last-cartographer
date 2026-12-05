@@ -45,9 +45,19 @@ export const SECTOR_RADIUS = 5200; // outer edge of the playable sector
 export const GATE_RADIUS = 5400; // the escape gate sits just past the edge
 
 // The chase camera: one projection for every world object.
+// The projection anchor and the ship's drawn position are DIFFERENT
+// points and must never be merged back into one constant: world objects
+// converge at the projection anchor (the ship's aim height), while the
+// ship sprite is drawn around its own anchor in the bottom band. The
+// beam emitter is a part of the ship, deliberately 40 px left of the
+// projection anchor.
 export const FOV = 500;
-export const SHIP_SCREEN_X = 640;
-export const SHIP_SCREEN_Y = 560;
+export const WORLD_PROJECTION_X = 640;
+export const WORLD_PROJECTION_Y = 490;
+export const SHIP_DRAW_X = 614;
+export const SHIP_DRAW_Y = 622;
+export const SHIP_EMITTER_X = 600;
+export const SHIP_EMITTER_Y = 490;
 export const HORIZON_Y = 168;
 export const DEPTH_SQUEEZE = 0.78; // how fast forward distance climbs the screen
 
