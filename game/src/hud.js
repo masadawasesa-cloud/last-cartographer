@@ -5,7 +5,7 @@ import { depthLabel, depthMultiplier, diveCostText } from './dive.js';
 import { formatWaveClock, shipRadiusFromStar } from './wave.js';
 import { lastLogLines } from './log.js';
 import { WORLD_TYPES } from './worlds.js';
-import { pickTargetWorld, projectToScreen, PLANET_RADIUS } from './render.js';
+import { pickTargetWorld, projectToScreen, PLANET_RADIUS, EFFECT_RADIUS, shipEmitterScreen } from './render.js';
 import { distanceTo } from './flight.js';
 
 function panel(ctx, x, y, w, h, fill) {
@@ -93,6 +93,26 @@ function fitText(ctx, text, maxWidth) {
   return text.slice(0, cut) + '…';
 }
 
+// Wrap on word boundaries only: a world name, a number, or a status
+// is never cut in the middle. A single word longer than the line
+// stays whole on its own line.
+function wrapLogText(ctx, text, maxWidth) {
+  const words = text.split(' ');
+  const out = [];
+  let cur = '';
+  for (const w of words) {
+    const next = cur ? `${cur} ${w}` : w;
+    if (cur && ctx.measureText(next).width > maxWidth) {
+      out.push(cur);
+      cur = w;
+    } else {
+      cur = next;
+    }
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
 function drawDiscoveryLog(ctx, log) {
   panel(ctx, 14, 576, 420, 130);
   ctx.save();
@@ -101,11 +121,29 @@ function drawDiscoveryLog(ctx, log) {
   ctx.fillStyle = '#ffd65a';
   ctx.fillText('DISCOVERY LOG', 28, 600);
   ctx.font = '14px monospace';
-  const lines = lastLogLines(log, 4);
-  lines.forEach((line, i) => {
-    ctx.fillStyle = line.tone === 'gold' ? '#ffd98a' : line.tone === 'danger' ? '#ff8a6b' : '#cfe0ff';
-    ctx.fillText(fitText(ctx, `> ${line.text}`, 392), 28, 624 + i * 20);
+  // Build display lines from the newest entries, wrapping each one;
+  // when space runs out, whole older entries are left out — the
+  // log's order, wording, and state are never altered.
+  const entries = lastLogLines(log, 8);
+  const wrapped = entries.map((line) => {
+    const parts = wrapLogText(ctx, line.text, 368);
+    return parts.map((part, i) => ({ text: (i === 0 ? '> ' : '  ') + part, tone: line.tone }));
   });
+  const picked = [];
+  let used = 0;
+  for (let i = wrapped.length - 1; i >= 0; i -= 1) {
+    if (used + wrapped[i].length > 4) break;
+    picked.unshift(wrapped[i]);
+    used += wrapped[i].length;
+  }
+  let y = 624;
+  for (const entryLines of picked) {
+    for (const line of entryLines) {
+      ctx.fillStyle = line.tone === 'gold' ? '#ffd98a' : line.tone === 'danger' ? '#ff8a6b' : '#cfe0ff';
+      ctx.fillText(line.text, 28, y);
+      y += 20;
+    }
+  }
   ctx.restore();
 }
 
@@ -157,17 +195,56 @@ function drawRunPanel(ctx, game) {
   ctx.restore();
 }
 
-// The world card yields to the world itself (Stage 1 layout rule,
-// approved design): while the target disc's projected bounding box
-// stays clear of the full card's zone, the full card shows. When the
-// box enters that zone, a mini card (name, pay, harvest time) shows in
-// the top-right gap instead. When the box would touch even the mini
-// card, the card hides — the TARGET line and the marker persist.
-const CARD_FULL = [880, 190, 372, 250];
-const CARD_MINI = [954, 88, 300, 85];
+// The world card yields to the world itself. It lives in one of a
+// few predefined safe zones and considers the whole scene: the
+// planet's rendered disc (by type, as approved) AND its label, the
+// ship, the active beam, and the fixed HUD panels (every zone is
+// clear of those by construction). Placement is stable: the card
+// keeps its zone until that zone is actually blocked, and a new
+// zone must be clear by a wider margin than the one that was left —
+// the asymmetry is the hysteresis, so the card never jitters
+// between zones frame to frame. When no full zone is free a mini
+// card shows; when nothing is free the card hides and the TARGET
+// bar keeps the name and status.
+const CARD_ZONES = [
+  { mode: 'full', rect: [880, 190, 372, 250] },
+  { mode: 'full', rect: [14, 176, 372, 250] },
+  { mode: 'mini', rect: [954, 88, 300, 85] },
+  { mode: 'mini', rect: [14, 462, 300, 85] },
+];
+const cardMem = { zone: 0 };
 
-function boxHitsDisc(bx, by, bw, bh, cx, cy, r) {
-  return cx + r > bx && cx - r < bx + bw && cy + r > by && cy - r < by + bh;
+function rectsOverlap(a, b, grow) {
+  return a[0] - grow < b[0] + b[2] && a[0] + a[2] + grow > b[0]
+    && a[1] - grow < b[1] + b[3] && a[1] + a[3] + grow > b[1];
+}
+
+function cardObstacles(ctx, game, world) {
+  const ship = game.ship;
+  const obs = [];
+  const p = projectToScreen(ship, world.x, world.y);
+  if (p.visible) {
+    const r = PLANET_RADIUS[world.type] * p.scale;
+    obs.push([p.x - r, p.y - r, r * 2, r * 2]);
+    // The planet's label rides above the disc (or on it — already
+    // inside the disc box then). Reserve its strip either way.
+    obs.push([p.x - 115, p.y - r - 36, 230, 32]);
+  }
+  // The ship's drawn box (SHIP_DRAW 614,622 at scale 0.80).
+  obs.push([614 - 125, 622 - 118, 250, 236]);
+  // The active beam: scan reach or the harvest channel segment.
+  const beamWorld = game.harvest.channelWorld
+    || (world.state === 'unvisited' && Math.hypot(world.x - ship.x, world.y - ship.y) <= SCAN_RADIUS ? world : null);
+  if (beamWorld) {
+    const bp = projectToScreen(ship, beamWorld.x, beamWorld.y);
+    if (bp.visible) {
+      const e = shipEmitterScreen(ship, game.harvest, game.timeSec);
+      const x1 = Math.min(e.x, bp.x);
+      const y1 = Math.min(e.y, bp.y);
+      obs.push([x1 - 14, y1 - 14, Math.abs(bp.x - e.x) + 28, Math.abs(bp.y - e.y) + 28]);
+    }
+  }
+  return obs;
 }
 
 function drawWorldCard(ctx, harvest, game) {
@@ -175,50 +252,64 @@ function drawWorldCard(ctx, harvest, game) {
   if (!world || world.state === 'lit' || world.state === 'taken') return;
   const card = harvest.card;
   if (!card) return;
-  const p = projectToScreen(game.ship, world.x, world.y);
-  const r = PLANET_RADIUS[world.type] * p.scale;
-  const fullHit = p.visible && boxHitsDisc(...CARD_FULL, p.x, p.y, r);
-  const miniHit = p.visible && boxHitsDisc(...CARD_MINI, p.x, p.y, r);
-  if (fullHit && miniHit) return; // hidden: the world owns the frame
+  const obs = cardObstacles(ctx, game, world);
+  const zoneFree = (zone, margin) => !obs.some((o) => rectsOverlap(zone.rect, o, margin));
+  let zi = cardMem.zone;
+  if (zi < 0 || !zoneFree(CARD_ZONES[zi], 2)) {
+    // Current zone blocked (or none): take the first zone that is
+    // clear by the wider entry margin. Full zones come first.
+    zi = CARD_ZONES.findIndex((z) => zoneFree(z, 14));
+    cardMem.zone = zi;
+  } else if (CARD_ZONES[zi].mode === 'mini') {
+    // Upgrade back to a full card as soon as one is properly clear.
+    const up = CARD_ZONES.findIndex((z) => z.mode === 'full' && zoneFree(z, 14));
+    if (up !== -1) {
+      zi = up;
+      cardMem.zone = zi;
+    }
+  }
+  if (zi === -1) return; // hidden: the world owns the frame
+  const zone = CARD_ZONES[zi];
+  const [zx, zy] = zone.rect;
   ctx.save();
-  if (fullHit) {
-    panel(ctx, ...CARD_MINI);
+  if (zone.mode === 'mini') {
+    panel(ctx, ...zone.rect);
     ctx.textAlign = 'left';
     ctx.font = 'bold 17px monospace';
     ctx.fillStyle = '#46e0ff';
-    ctx.fillText(fitText(ctx, world.name.toUpperCase(), 268), 970, 114);
+    ctx.fillText(fitText(ctx, world.name.toUpperCase(), 268), zx + 16, zy + 26);
     ctx.font = 'bold 15px monospace';
     ctx.fillStyle = '#ffd65a';
-    ctx.fillText(`PAY AT ×${depthMultiplier(game.dive)}: ${(card.value * depthMultiplier(game.dive)).toLocaleString('en-US')}`, 970, 138);
+    ctx.fillText(`PAY AT ×${depthMultiplier(game.dive)}: ${(card.value * depthMultiplier(game.dive)).toLocaleString('en-US')}`, zx + 16, zy + 50);
     ctx.font = '13px monospace';
     ctx.fillStyle = '#cfe0ff';
-    ctx.fillText(`HARVEST ${card.harvestSeconds.toFixed(0)}s — HOLD F`, 970, 160);
+    ctx.fillText(`HARVEST ${card.harvestSeconds.toFixed(0)}s — HOLD F`, zx + 16, zy + 72);
     ctx.restore();
     return;
   }
-  panel(ctx, ...CARD_FULL);
+  panel(ctx, ...zone.rect);
   ctx.textAlign = 'left';
   ctx.font = 'bold 19px monospace';
   ctx.fillStyle = '#46e0ff';
-  ctx.fillText(world.name.toUpperCase(), 900, 220);
+  ctx.fillText(world.name.toUpperCase(), zx + 20, zy + 30);
   ctx.font = '14px monospace';
   ctx.fillStyle = '#ffd98a';
-  ctx.fillText(`${card.typeLabel} · ${card.ringLabel} RING`, 900, 242);
+  ctx.fillText(`${card.typeLabel} · ${card.ringLabel} RING`, zx + 20, zy + 52);
   ctx.fillStyle = '#e8ecf4';
   ctx.font = '15px monospace';
-  ctx.fillText(`VALUE      ${card.value.toLocaleString('en-US')}`, 900, 272);
-  ctx.fillText(`SOULS      ${card.souls.toLocaleString('en-US')}`, 900, 296);
-  ctx.fillText(`RELICS     ${card.artifacts}`, 900, 320);
-  if (card.fuel > 0) ctx.fillText(`FUEL CACHE +${card.fuel}`, 900, 344);
+  ctx.fillText(`VALUE      ${card.value.toLocaleString('en-US')}`, zx + 20, zy + 82);
+  ctx.fillText(`SOULS      ${card.souls.toLocaleString('en-US')}`, zx + 20, zy + 106);
+  ctx.fillText(`RELICS     ${card.artifacts}`, zx + 20, zy + 130);
+  if (card.fuel > 0) ctx.fillText(`FUEL CACHE +${card.fuel}`, zx + 20, zy + 154);
   ctx.fillStyle = '#ffd65a';
   ctx.font = 'bold 16px monospace';
-  ctx.fillText(`PAY AT ×${depthMultiplier(game.dive)}: ${(card.value * depthMultiplier(game.dive)).toLocaleString('en-US')}`, 900, 372);
+  ctx.fillText(`PAY AT ×${depthMultiplier(game.dive)}: ${(card.value * depthMultiplier(game.dive)).toLocaleString('en-US')}`, zx + 20, zy + 182);
   ctx.fillStyle = '#cfe0ff';
   ctx.font = '13px monospace';
-  ctx.fillText(`HARVEST ${card.harvestSeconds.toFixed(0)}s — HOLD F`, 900, 398);
+  ctx.fillText(`HARVEST ${card.harvestSeconds.toFixed(0)}s — HOLD F`, zx + 20, zy + 208);
   ctx.fillStyle = '#9fb4d8';
   ctx.font = 'italic 13px monospace';
-  ctx.fillText(fitText(ctx, card.discovery, 344), 900, 424);
+  ctx.fillText(fitText(ctx, card.discovery, 344), zx + 20, zy + 234);
   ctx.restore();
 }
 
@@ -240,7 +331,7 @@ function drawTargetLine(ctx, game) {
   ctx.font = 'bold 16px monospace';
   ctx.fillStyle = '#9fb4d8';
   const label = `TARGET: ${target.name.toUpperCase()} — ${dist.toLocaleString('en-US')} M — `;
-  const status = inRange ? 'DALAM JANGKAUAN' : 'TERLALU JAUH';
+  const status = inRange ? 'IN RANGE' : 'OUT OF RANGE';
   let fontPx = 16;
   let labelW = ctx.measureText(label).width;
   let statusW = ctx.measureText(status).width;
@@ -364,7 +455,7 @@ export function drawSectorMap(ctx, game) {
   ctx.fillText(`CAMPAIGN CHART — ${sector.system} · ${sector.star.toUpperCase()}`, 640, 52);
   ctx.font = '15px monospace';
   ctx.fillStyle = '#cfe0ff';
-  ctx.fillText('Rings are depth. Gold is lit, cyan is scanned, red is taken. The red arc is the wall, right now.', 640, 80);
+  ctx.fillText('Rings are depth. A world\'s SHAPE tells its state — the legend is at the left. The dashed red circle is the wall, right now.', 640, 80);
 
   // Depth rings.
   for (const ring of [{ r: 5200, label: 'RIM ×1' }, { r: 4200, label: 'DRIFT ×2' }, { r: 3000, label: 'DEEP ×4' }, { r: 1800, label: 'CORE ×8' }]) {
@@ -377,19 +468,25 @@ export function drawSectorMap(ctx, game) {
     ctx.font = '13px monospace';
     ctx.fillText(ring.label, cx + ring.r * scale * 0.72, cy - ring.r * scale * 0.72);
   }
-  // The wall, as a red arc at its true radius.
+  // The wall, as a dashed red circle at its true radius — dashed so
+  // it can never be confused with a solid depth ring.
   ctx.strokeStyle = '#ff5a2a';
-  ctx.lineWidth = 5;
+  ctx.lineWidth = 4;
+  ctx.setLineDash([14, 9]);
   ctx.beginPath();
   ctx.arc(cx, cy, wall.radius * scale, 0, Math.PI * 2);
   ctx.stroke();
+  ctx.setLineDash([]);
   // The star.
   ctx.fillStyle = '#fff3c4';
   ctx.beginPath();
   ctx.arc(cx, cy, 10, 0, Math.PI * 2);
   ctx.fill();
-  // Worlds as dots, coloured by type: the whole campaign's 47, this
-  // sector's bright and named, the other sectors' dimmed.
+  // Worlds. On the current sector the STATE is a shape, not just a
+  // colour: hollow = unvisited, dashed = scanned, filled gold with a
+  // ring = lit, crossed = taken. The type colour survives as a centre
+  // dot — secondary information. Other sectors stay dim context dots.
+  const target = pickTargetWorld(game);
   for (const sec of game.campaign.sectors) {
     const current = sec === sector;
     for (const world of sec.worlds) {
@@ -397,46 +494,202 @@ export function drawSectorMap(ctx, game) {
       const wy = cy + world.y * scale;
       const color = WORLD_TYPES[world.type].sea;
       ctx.save();
-      ctx.globalAlpha = current ? 1 : 0.45;
-      ctx.fillStyle = world.state === 'lit' ? '#ffd65a' : world.state === 'taken' ? '#ff5a2a' : world.state === 'scanned' ? '#46e0ff' : color;
-      ctx.beginPath();
-      ctx.arc(wx, wy, current && world.state === 'lit' ? 7 : 5, 0, Math.PI * 2);
-      ctx.fill();
+      if (!current) {
+        ctx.globalAlpha = 0.45;
+        ctx.fillStyle = world.state === 'lit' ? '#ffd65a' : world.state === 'taken' ? '#ff5a2a' : world.state === 'scanned' ? '#46e0ff' : color;
+        ctx.beginPath();
+        ctx.arc(wx, wy, 5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+        continue;
+      }
+      if (world.state === 'lit') {
+        ctx.fillStyle = '#ffd65a';
+        ctx.beginPath();
+        ctx.arc(wx, wy, 6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#ffd65a';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(wx, wy, 10, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (world.state === 'taken') {
+        ctx.strokeStyle = 'rgba(255,90,42,0.45)';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.arc(wx, wy, 6, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.strokeStyle = '#ff5a2a';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(wx - 5, wy - 5);
+        ctx.lineTo(wx + 5, wy + 5);
+        ctx.moveTo(wx + 5, wy - 5);
+        ctx.lineTo(wx - 5, wy + 5);
+        ctx.stroke();
+      } else if (world.state === 'scanned') {
+        ctx.strokeStyle = '#46e0ff';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([5, 3.5]);
+        ctx.beginPath();
+        ctx.arc(wx, wy, 6.5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(wx, wy, 2.4, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(wx, wy, 5.5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(wx, wy, 1.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
       ctx.restore();
-      if (current && world.state !== 'taken') {
+      if (world === target) {
+        // The active target wears a diamond — visible over any state.
+        ctx.save();
+        ctx.strokeStyle = '#bffbff';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(wx, wy - 13);
+        ctx.lineTo(wx + 13, wy);
+        ctx.lineTo(wx, wy + 13);
+        ctx.lineTo(wx - 13, wy);
+        ctx.closePath();
+        ctx.stroke();
+        ctx.restore();
+      }
+      if (world.state !== 'taken') {
         ctx.fillStyle = '#e8ecf4';
         ctx.font = '11px monospace';
-        ctx.fillText(world.name.toUpperCase(), wx, wy - 10);
+        ctx.fillText(world.name.toUpperCase(), wx, wy - 16);
       }
     }
   }
-  // The gate.
+  // The gate: a double chevron pointing outward along its true angle.
   const gx = cx + Math.cos(sector.gateAngle) * GATE_RADIUS * scale;
   const gy = cy + Math.sin(sector.gateAngle) * GATE_RADIUS * scale;
+  ctx.save();
+  ctx.translate(gx, gy);
+  ctx.rotate(sector.gateAngle);
   ctx.strokeStyle = '#46ff9a';
   ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.arc(gx, gy, 12, 0, Math.PI * 2);
-  ctx.stroke();
+  for (const off of [-5, 3]) {
+    ctx.beginPath();
+    ctx.moveTo(off - 4, -8);
+    ctx.lineTo(off + 5, 0);
+    ctx.lineTo(off - 4, 8);
+    ctx.stroke();
+  }
+  ctx.restore();
   ctx.fillStyle = '#7dffb0';
   ctx.font = 'bold 12px monospace';
   ctx.fillText('GATE', gx, gy - 18);
-  // The ship.
+  // The ship: a directional triangle on its true heading, with a
+  // thin dashed bearing line to the active target — a direction
+  // hint only, never a route.
   const sx = cx + ship.x * scale;
   const sy = cy + ship.y * scale;
+  if (target && sector.worlds.includes(target)) {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(70,224,255,0.55)';
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([5, 5]);
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.lineTo(cx + target.x * scale, cy + target.y * scale);
+    ctx.stroke();
+    ctx.restore();
+  }
+  ctx.save();
+  ctx.translate(sx, sy);
+  ctx.rotate(ship.angle);
   ctx.fillStyle = '#ffffff';
+  ctx.strokeStyle = '#0b1030';
+  ctx.lineWidth = 1.5;
   ctx.beginPath();
-  ctx.arc(sx, sy, 6, 0, Math.PI * 2);
+  ctx.moveTo(12, 0);
+  ctx.lineTo(-8, -7);
+  ctx.lineTo(-8, 7);
+  ctx.closePath();
   ctx.fill();
-  ctx.strokeStyle = '#ffffff';
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(sx, sy);
-  ctx.lineTo(sx + Math.cos(ship.angle) * 18, sy + Math.sin(ship.angle) * 18);
   ctx.stroke();
+  ctx.restore();
   ctx.fillStyle = '#e8ecf4';
   ctx.font = 'bold 12px monospace';
   ctx.fillText('PETA', sx, sy + 22);
+  // Compact legend: every symbol on the chart, drawn as itself.
+  panel(ctx, 36, 448, 240, 204);
+  ctx.save();
+  ctx.textAlign = 'left';
+  ctx.font = 'bold 13px monospace';
+  ctx.fillStyle = '#ffd65a';
+  ctx.fillText('LEGEND', 52, 472);
+  ctx.font = '12px monospace';
+  ctx.fillStyle = '#cfe0ff';
+  const legendRow = (yy, draw, label) => {
+    ctx.save();
+    ctx.translate(64, yy - 4);
+    draw();
+    ctx.restore();
+    ctx.fillText(label, 86, yy);
+  };
+  legendRow(498, () => {
+    ctx.strokeStyle = '#9fb4d8';
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(0, 0, 5.5, 0, Math.PI * 2); ctx.stroke();
+  }, 'UNVISITED');
+  legendRow(524, () => {
+    ctx.strokeStyle = '#46e0ff';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([5, 3.5]);
+    ctx.beginPath(); ctx.arc(0, 0, 6.5, 0, Math.PI * 2); ctx.stroke();
+    ctx.setLineDash([]);
+  }, 'SCANNED');
+  legendRow(550, () => {
+    ctx.fillStyle = '#ffd65a';
+    ctx.beginPath(); ctx.arc(0, 0, 5, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#ffd65a';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(0, 0, 9, 0, Math.PI * 2); ctx.stroke();
+  }, 'LIT');
+  legendRow(576, () => {
+    ctx.strokeStyle = '#ff5a2a';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(-5, -5); ctx.lineTo(5, 5);
+    ctx.moveTo(5, -5); ctx.lineTo(-5, 5);
+    ctx.stroke();
+  }, 'TAKEN');
+  legendRow(602, () => {
+    ctx.strokeStyle = '#bffbff';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(0, -8); ctx.lineTo(8, 0); ctx.lineTo(0, 8); ctx.lineTo(-8, 0);
+    ctx.closePath(); ctx.stroke();
+  }, 'TARGET');
+  legendRow(628, () => {
+    ctx.strokeStyle = '#46ff9a';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(-6, -6); ctx.lineTo(2, 0); ctx.lineTo(-6, 6);
+    ctx.stroke();
+    ctx.strokeStyle = '#ff5a2a';
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath();
+    ctx.moveTo(6, -6); ctx.lineTo(14, -6);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }, 'GATE · WALL (DASHED)');
+  ctx.restore();
   // Legend.
   ctx.textAlign = 'left';
   ctx.font = '14px monospace';

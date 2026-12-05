@@ -18,6 +18,39 @@
   .touch-ui { display: none; }
   body.touch .touch-ui { display: block; }
   .tcluster { position: absolute; z-index: 5; }
+  /* Safe areas: clusters keep clear of notches, rounded corners and
+     the home-indicator/gesture zone by the device's own insets. */
+  .tcluster {
+    margin-top: env(safe-area-inset-top, 0px);
+    margin-right: env(safe-area-inset-right, 0px);
+    margin-bottom: env(safe-area-inset-bottom, 0px);
+    margin-left: env(safe-area-inset-left, 0px);
+  }
+  /* Portrait: the 16:9 stage is a band in the middle of the screen,
+     so the clusters move out of the band entirely and anchor to the
+     screen's own safe edges — the play field is never covered. The
+     input mapping does not change, only where the buttons sit. */
+  @media (orientation: portrait) {
+    .tcluster { position: fixed; }
+  }
+  /* Very wide landscape (long phones, >= 19:10): the stage leaves
+     black bars at the screen's sides. The clusters move into those
+     bars as vertical stacks — no button covers the game at all.
+     Narrower landscape screens keep the overlay layout above. */
+  @media (orientation: landscape) and (min-aspect-ratio: 19/10) {
+    .tcluster { position: fixed; width: 76px !important; height: 100% !important; top: 0; }
+    .tcluster [data-code="KeyA"] { left: 15px !important; bottom: 150px !important; }
+    .tcluster [data-code="KeyD"] { left: 15px !important; bottom: 96px !important; }
+    .tcluster [data-code="KeyS"] { left: 15px !important; bottom: 204px !important; }
+    .tcluster [data-code="KeyW"] { right: 8px !important; bottom: 24px !important; }
+    .tcluster [data-code="KeyF"] { right: 8px !important; bottom: 80px !important; }
+    .tcluster [data-code="KeyE"] { right: 16px !important; bottom: 136px !important; }
+    .tcluster [data-code="Space"] { right: 16px !important; bottom: 190px !important; }
+    .tcluster [data-code="KeyM"] { right: 16px !important; top: 16px !important; }
+    .tcluster [data-code="KeyP"] { right: 16px !important; top: 70px !important; }
+    .tcluster [data-code="Enter"] { left: 15px !important; bottom: 24px !important; }
+    .tcluster:has([data-code="Enter"]) { left: 0 !important; transform: none !important; }
+  }
   .tbtn {
     position: absolute; display: flex; align-items: center; justify-content: center;
     width: 11vmin; height: 11vmin; min-width: 46px; min-height: 46px; max-width: 86px; max-height: 86px;
@@ -27,7 +60,7 @@
     touch-action: none; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent;
   }
   .tbtn.on { background: rgba(70,200,255,0.4); border-color: #46e0ff; }
-  .tbtn.small { width: 8.5vmin; height: 8.5vmin; min-width: 40px; min-height: 40px; font-size: 11px; }
+  .tbtn.small { width: 8.5vmin; height: 8.5vmin; min-width: 44px; min-height: 44px; font-size: 11px; }
   .tbtn.big { width: 13vmin; height: 13vmin; max-width: 100px; max-height: 100px; }
   /* Wide action buttons: sized so their word fits inside the box at
      phone vmin scales — a label must never spill onto its neighbour. */
