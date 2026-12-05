@@ -467,23 +467,11 @@ function paintShipHull(g, rng) {
   g.lineTo(-102, 142);
   g.stroke();
 
-  // -- Livery on the bow's lit flank; registry stripes aft. The name
-  // is painted TURNED (rotated 180° in this frame): the renderer
-  // turns the whole ship by the game's axis (≈ −163°), so the
-  // turned painting lands within ±17° of upright on screen at
-  // either rotation sign — verified by the two-direction rotation
-  // proof. In this module's own frame it reads upside down; that
-  // is its working position, not a mirror (rotation cannot mirror).
-  g.save();
-  g.translate(84, 56);
-  g.rotate(Math.PI - 0.07);
-  g.font = 'bold 17px monospace';
-  g.textAlign = 'center';
-  g.fillStyle = 'rgba(10,16,28,0.35)';
-  g.fillText('LC-47 · PETA', 1.2, 1.2);
-  g.fillStyle = 'rgba(228,238,252,0.85)';
-  g.fillText('LC-47 · PETA', 0, 0);
-  g.restore();
+  // -- Registry stripes on the bow's lit flank. The ship's NAME is
+  // not painted here: the renderer draws it per frame as a
+  // screen-space overlay (render.js, drawShipLabel), anchored at
+  // labelAnchor, so it reads horizontal at any ship rotation —
+  // baked into the hull it was only upright at one fixed axis.
   g.fillStyle = '#ffb14e';
   g.fillRect(-128, 63, 46, 5);
   g.fillStyle = 'rgba(232,240,252,0.9)';
@@ -704,6 +692,7 @@ export function createShipArt({ width = 1300, height = 920, seed = 47 } = {}) {
     hull: crop(hullFull),
     emissive: crop(emissiveFull),
     engineCenter: { x: -24, y: 0, r: RING_R },
+    labelAnchor: { x: 84, y: 56 },
     thrusterPorts: SHIP_BELLS.map((b) => ({ x: -152, y: b.v, r: b.r })),
   };
 }

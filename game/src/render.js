@@ -2300,6 +2300,30 @@ export function drawShip(ctx, ship, harvest, timeSec) {
   ctx.globalAlpha = 0.15 + 0.05 * Math.sin(timeSec * 2.1);
   ctx.drawImage(ringPulseSprite, x, y, w, h);
   ctx.globalAlpha = 1;
+  // The name last, as a screen-space overlay: anchored to the hull
+  // but counter-rotated, so it reads horizontal at any rotation.
+  ctx.globalCompositeOperation = 'source-over';
+  drawShipLabel(ctx, shipArt, ship.banking + SHIP_AXIS);
+  ctx.restore();
+}
+
+// The ship's name, drawn per frame (text is cheap; baking it into
+// the hull tied its readability to one fixed axis). It is anchored
+// to the hull at the art's labelAnchor — inside the ship transform,
+// so it follows position, banking shake and scale — and
+// counter-rotated by the ship's total screen rotation (banking +
+// axis), so the glyphs stay horizontal in screen space no matter
+// how the hull is turned. Exported for the rotation QA sheet.
+export function drawShipLabel(ctx, art, totalAngle) {
+  ctx.save();
+  ctx.translate(art.labelAnchor.x, art.labelAnchor.y);
+  ctx.rotate(-totalAngle);
+  ctx.font = 'bold 17px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(10,16,28,0.35)';
+  ctx.fillText('LC-47 · PETA', 1.2, 1.2);
+  ctx.fillStyle = 'rgba(228,238,252,0.85)';
+  ctx.fillText('LC-47 · PETA', 0, 0);
   ctx.restore();
 }
 
