@@ -1993,6 +1993,23 @@ const flameBlobs = [];
   }
 }
 
+// Smoke blob sprite (environment Step 7 guard pass): the wall's
+// smoke used to build a fresh radial gradient per blob per frame.
+// One baked sprite with the same falloff replaces them all — the
+// per-frame smoke path is now drawImage only.
+const smokeSprite = (() => {
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 256;
+  const sctx = c.getContext('2d');
+  const g = sctx.createRadialGradient(128, 128, 0, 128, 128, 128);
+  g.addColorStop(0, 'rgba(24,10,10,0.34)');
+  g.addColorStop(1, 'rgba(24,10,10,0)');
+  sctx.fillStyle = g;
+  sctx.fillRect(0, 0, 256, 256);
+  return c;
+})();
+
 const embers = [];
 {
   const rng = mulberry32(777);
@@ -2111,11 +2128,7 @@ function drawSupernovaWall(ctx, ship, wall, timeSec) {
     const sx = p.x + (toStarX / tl) * 60 * p.scale + wob;
     const sy = p.y + (toStarY / tl) * 60 * p.scale;
     const r = Math.max(8, 150 * p.scale);
-    const g = ctx.createRadialGradient(sx, sy, 0, sx, sy, r);
-    g.addColorStop(0, 'rgba(24,10,10,0.34)');
-    g.addColorStop(1, 'rgba(24,10,10,0)');
-    ctx.fillStyle = g;
-    ctx.fillRect(sx - r, sy - r, r * 2, r * 2);
+    ctx.drawImage(smokeSprite, sx - r, sy - r, r * 2, r * 2);
   }
   // The burning body: continuous strokes, deep red out to bright core.
   // The front's face: a shaded shoulder on the side that faces the
@@ -2716,6 +2729,21 @@ function ensureBeamSprites() {
 // span toward the world. Drawn additively; the caller restores
 // state. Endpoints are recomputed by the caller every frame, so
 // the beam follows the ship without detaching.
+// The beam's contact geometry, as a pure function so it can be
+// unit-tested: the rim point on the centre-to-emitter axis at
+// 0.98 of the disc radius. One geometry for both cases — outside
+// the disc it is the near rim; inside it (the emitter often
+// projects onto the face at harvest range) it is the rim the beam
+// reaches outward. Returns null when the emitter sits (nearly) on
+// the centre, where no direction exists.
+export function beamContactPoint(cx, cy, discR, ex, ey) {
+  const dx = ex - cx;
+  const dy = ey - cy;
+  const dl = Math.hypot(dx, dy);
+  if (dl <= 1) return null;
+  return { x: cx + (dx / dl) * discR * 0.98, y: cy + (dy / dl) * discR * 0.98 };
+}
+
 function drawHarvestBeam(ctx, x1, y1, x2, y2, progress, timeSec) {
   ensureBeamSprites();
   const dx = x2 - x1;
@@ -2895,18 +2923,9 @@ function drawBeams(ctx, ship, harvest, timeSec) {
       const discR = PLANET_RADIUS[world.type] * p.scale;
       const pr = EFFECT_RADIUS[world.ring] * p.scale;
       const e = shipEmitterScreen(ship, harvest, timeSec);
-      let dx = e.x - p.x;
-      let dy = e.y - p.y;
-      const dl = Math.hypot(dx, dy);
-      if (dl > 1) {
-        // One geometry for both cases: the contact is the rim
-        // point on the centre→emitter axis. Outside the disc that
-        // is the near rim; inside it (the emitter often projects
-        // onto the face at harvest range) it is the rim the beam
-        // reaches outward — either way the beam ends AT the edge
-        // and never spears the centre or the far side.
-        dx /= dl; dy /= dl;
-        drawHarvestBeam(ctx, e.x, e.y, p.x + dx * discR * 0.98, p.y + dy * discR * 0.98, harvest.channelProgress, timeSec);
+      const contact = beamContactPoint(p.x, p.y, discR, e.x, e.y);
+      if (contact) {
+        drawHarvestBeam(ctx, e.x, e.y, contact.x, contact.y, harvest.channelProgress, timeSec);
       }
       ctx.save();
       // Channel progress ring on the world, with the same dark
