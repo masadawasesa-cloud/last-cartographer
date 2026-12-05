@@ -1388,6 +1388,40 @@ function paintPlanetSprite(world) {
   rctx.stroke();
   rctx.restore();
 
+  // Cloud layer (environment Step 2): the living worlds' cloud
+  // swirls on their own cached canvas, so drawWorld can turn them
+  // slowly over the face. It samples the SAME swirl field the face
+  // pass uses, shaded by the same light, at low alpha — the drift
+  // reads as weather, and the slow turn never fights the baked
+  // terminator. Baked once, like every layer here.
+  let cloud = null;
+  if (surf.cloud) {
+    cloud = document.createElement('canvas');
+    cloud.width = size;
+    cloud.height = size;
+    const cg = cloud.getContext('2d');
+    const cimg = cg.createImageData(size, size);
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) {
+        const dx = (x - cx) / R;
+        const dy = (y - cy) / R;
+        const d2 = dx * dx + dy * dy;
+        if (d2 > 1) continue;
+        const nz = Math.sqrt(1 - d2);
+        const diff = Math.max(0, dx * LX + dy * LY + nz * 0.62);
+        const swirl = fbmCloud(dx * 3 + dy * 1.4 + o3, dy * 3 - dx * 0.8, 3);
+        const cover = Math.min(1, Math.max(0, (swirl - 0.52) / 0.3));
+        if (cover <= 0) continue;
+        const i = (y * size + x) * 4;
+        cimg.data[i] = 232;
+        cimg.data[i + 1] = 242;
+        cimg.data[i + 2] = 255;
+        cimg.data[i + 3] = cover * (0.06 + 0.22 * diff) * 255;
+      }
+    }
+    cg.putImageData(cimg, 0, 0);
+  }
+
   // Ring, front half: the part of the ring that passes in front of the
   // disc, clipped to the ring's own lower half in ring space.
   let front = null;
@@ -1405,7 +1439,7 @@ function paintPlanetSprite(world) {
     strokeRing(fx2);
     fx2.restore();
   }
-  return { main, front, rim };
+  return { main, front, rim, cloud };
 }
 
 export function getPlanetSprite(world) {
@@ -1658,16 +1692,56 @@ function drawWorld(ctx, ship, world, showLabels, target, timeSec) {
   ctx.translate(p.x, p.y);
   ctx.rotate(faceRot);
   ctx.drawImage(taken ? getTakenSprite(world) : sprite.main, -box / 2, -box / 2, box, box);
-  // The atmosphere rim rides over the living face (its own cached
-  // layer), under the ring's front half; taken worlds keep their
-  // drained sprite without it.
-  if (sprite.rim && !taken) ctx.drawImage(sprite.rim, -box / 2, -box / 2, box, box);
+  // Environment Step 2: the living layers move. Every phase and
+  // speed derives from the world's seed and the game clock — pure
+  // functions of (seed, timeSec), no per-frame allocation, and
+  // frozen while the game is paused, because timeSec is
+  // accumulated game time. Taken worlds keep their still,
+  // drained treatment: no cloud, no rim, no pulse.
+  let wphase = 0;
+  if (!taken) {
+    const wseed = hashString(`${world.name}|${world.id}|anim`);
+    wphase = (wseed % 628) / 100;
+    if (sprite.cloud) {
+      // Cloud drift: the swirl layer turns slowly over the face,
+      // a full turn in roughly twenty minutes.
+      const cAng = timeSec * 0.006 * (0.8 + 0.4 * (((wseed >> 3) % 100) / 100)) + wphase;
+      ctx.save();
+      ctx.rotate(cAng);
+      ctx.globalAlpha = effAlpha * 0.9;
+      ctx.drawImage(sprite.cloud, -box / 2, -box / 2, box, box);
+      ctx.restore();
+    }
+    if (sprite.rim) {
+      // Rim breathing: the atmosphere layer's intensity pulses
+      // gently (±8%), turning a hair against the clouds so the
+      // layers carry a slight parallax.
+      const breath = 0.84 + 0.16 * (0.5 + 0.5 * Math.sin(timeSec * 0.45 + wphase * 1.7));
+      ctx.save();
+      ctx.rotate(-timeSec * 0.002 + wphase * 0.1);
+      ctx.globalAlpha = effAlpha * breath;
+      ctx.drawImage(sprite.rim, -box / 2, -box / 2, box, box);
+      ctx.restore();
+    }
+    ctx.globalAlpha = effAlpha;
+  }
   if (sprite.front) ctx.drawImage(sprite.front, -box / 2, -box / 2, box, box);
   // Detail reveals itself as the disc grows: full by ~190 px radius.
   const detailAlpha = taken ? 0 : clamp01((radius - 80) / 110);
   if (detailAlpha > 0.01) {
     ctx.globalAlpha = effAlpha * detailAlpha;
     ctx.drawImage(getDetailSprite(world), -box / 2, -box / 2, box, box);
+    // Ember and forge detail is emissive — vent cracks and work
+    // lights — and pulses on the game clock through an additive
+    // re-draw of the same cached layer (peak +18%, floored +2%).
+    if (world.type === 'ember' || world.type === 'forge') {
+      const pulse = 0.10 + 0.08 * Math.sin(timeSec * 1.3 + wphase);
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.globalAlpha = effAlpha * detailAlpha * pulse;
+      ctx.drawImage(getDetailSprite(world), -box / 2, -box / 2, box, box);
+      ctx.restore();
+    }
   }
   ctx.restore();
   if (taken) {
