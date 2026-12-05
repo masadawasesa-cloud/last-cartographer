@@ -2297,6 +2297,15 @@ export function drawShip(ctx, ship, harvest, timeSec) {
   // On top: the emissive cores, then the ring's breathing pulse.
   ctx.globalCompositeOperation = 'lighter';
   ctx.drawImage(shipArt.emissive, x, y, w, h);
+  // While the beam channels, the emitter blister glints — the
+  // beam's source made visible on the hull, in the same additive
+  // pass as the emissive cores, pulsing on the game clock.
+  if (harvest && harvest.channelWorld) {
+    ensureBeamSprites();
+    ctx.globalAlpha = 0.45 + 0.25 * Math.sin(timeSec * 23);
+    ctx.drawImage(emitterGlintSprite, EMITTER_LOCAL.x - 22, EMITTER_LOCAL.y - 22, 44, 44);
+    ctx.globalAlpha = 1;
+  }
   ctx.globalAlpha = 0.15 + 0.05 * Math.sin(timeSec * 2.1);
   ctx.drawImage(ringPulseSprite, x, y, w, h);
   ctx.globalAlpha = 1;
@@ -2328,6 +2337,106 @@ export function drawShipLabel(ctx, art, totalAngle) {
 }
 
 // --- Beams ------------------------------------------------------------------
+
+// --- Harvest beam sprites ----------------------------------------------
+// The channel beam is drawn from sprites baked once and reused:
+// a soft gold glow (the tether), a bright core that grows with
+// channel progress, one pulse blob that rides the core toward the
+// world, and a radial dot for the contact glow at the rim. Each is
+// painted pointing +x with its origin at the left-centre, so a
+// frame draw is one translate/rotate/stretch per layer. Additive
+// blending with capped alphas; flicker comes from the game clock.
+// No per-frame painting, no shadowBlur, no random values.
+let beamGlowSprite = null;
+let beamCoreSprite = null;
+let beamPulseSprite = null;
+let beamDotSprite = null;
+let emitterGlintSprite = null;
+
+function beamStrip(width, height, stops) {
+  const c = document.createElement('canvas');
+  c.width = width;
+  c.height = height;
+  const g = c.getContext('2d');
+  const hg = g.createLinearGradient(0, 0, width, 0);
+  for (const [at, col] of stops) hg.addColorStop(at, col);
+  g.fillStyle = hg;
+  g.fillRect(0, 0, width, height);
+  const vg = g.createLinearGradient(0, 0, 0, height);
+  vg.addColorStop(0, 'rgba(0,0,0,0)');
+  vg.addColorStop(0.5, 'rgba(0,0,0,1)');
+  vg.addColorStop(1, 'rgba(0,0,0,0)');
+  g.globalCompositeOperation = 'destination-in';
+  g.fillStyle = vg;
+  g.fillRect(0, 0, width, height);
+  return c;
+}
+
+function beamBlob(size, inner, outer) {
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const g = c.getContext('2d');
+  const rg = g.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+  rg.addColorStop(0, inner);
+  rg.addColorStop(1, outer);
+  g.fillStyle = rg;
+  g.fillRect(0, 0, size, size);
+  return c;
+}
+
+function ensureBeamSprites() {
+  if (beamGlowSprite) return;
+  beamGlowSprite = beamStrip(256, 64, [
+    [0, 'rgba(255,180,70,0)'],
+    [0.12, 'rgba(255,190,80,0.50)'],
+    [1, 'rgba(255,205,90,0.75)'],
+  ]);
+  beamCoreSprite = beamStrip(256, 24, [
+    [0, 'rgba(255,240,200,0)'],
+    [0.10, 'rgba(255,244,205,0.85)'],
+    [1, 'rgba(255,250,220,0.95)'],
+  ]);
+  beamPulseSprite = beamBlob(64, 'rgba(255,246,215,0.95)', 'rgba(255,200,80,0)');
+  beamDotSprite = beamBlob(64, 'rgba(255,230,160,0.9)', 'rgba(255,190,70,0)');
+  emitterGlintSprite = beamBlob(64, 'rgba(255,250,225,1)', 'rgba(255,210,100,0)');
+}
+
+// The channel beam itself: a dim tether over the full span, a
+// bright core that grows from the emitter toward the world as
+// channelProgress runs 0→1, and one restrained pulse riding the
+// span toward the world. Drawn additively; the caller restores
+// state. Endpoints are recomputed by the caller every frame, so
+// the beam follows the ship without detaching.
+function drawHarvestBeam(ctx, x1, y1, x2, y2, progress, timeSec) {
+  ensureBeamSprites();
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const len = Math.hypot(dx, dy);
+  if (len < 4) return;
+  const ang = Math.atan2(dy, dx);
+  const flick = 0.92 + 0.08 * Math.sin(timeSec * 23 + len * 0.05);
+  const prog = Math.min(1, Math.max(0, progress));
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.translate(x1, y1);
+  ctx.rotate(ang);
+  ctx.globalAlpha = 0.30 * flick;
+  ctx.drawImage(beamGlowSprite, 0, -32, len, 64);
+  const coreLen = Math.max(2, len * prog);
+  ctx.globalAlpha = 0.78 * flick;
+  ctx.drawImage(beamCoreSprite, 0, -12, coreLen, 24);
+  const pt = (timeSec * 0.85) % 1;
+  ctx.globalAlpha = 0.55 * Math.sin(Math.PI * pt);
+  ctx.drawImage(beamPulseSprite, pt * len * 0.94 - 30, -15, 60, 30);
+  ctx.restore();
+  // Contact glow where the beam meets the rim.
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.globalAlpha = 0.55 * flick;
+  ctx.drawImage(beamDotSprite, x2 - 26, y2 - 26, 52, 52);
+  ctx.restore();
+}
 
 // --- Beam volume ------------------------------------------------------
 // A beam drawn as a tapered volume, not a flat line: a soft glow
@@ -2469,45 +2578,29 @@ function drawBeams(ctx, ship, harvest, timeSec) {
   if (world) {
     const p = projectToScreen(ship, world.x, world.y);
     if (p.visible) {
-      // Harvest beam: gold, thick at the ship, striking the planet's face
-      // off-centre so the streak reads long and diagonal, never a stub.
-      // Deliberately keyed to the RING, not the type: the harvest
-      // effect's geometry (beam contact, progress ring) keeps its
-      // post-Prompt-4 values — the planet stage changed the disc,
-      // not the effects (Denny's ruling on the Prompt 5 boundary).
+      // The channel beam runs from the ship's emitter to the
+      // world's NEAR RIM — the point on the rendered disc's edge
+      // closest to the emitter — and never crosses the face toward
+      // the centre. The disc radius is the one drawWorld renders
+      // (PLANET_RADIUS × projection scale); the progress ring
+      // below stays on the EFFECT_RADIUS circle, as before.
+      const discR = PLANET_RADIUS[world.type] * p.scale;
       const pr = EFFECT_RADIUS[world.ring] * p.scale;
-      // Contact point per the approved design: in harvest range the
-      // beam strikes the face point toward the ship, offset
-      // (-0.35r, +0.18r); farther out it opens to (-0.42r, +0.55r),
-      // blended by forward distance so the point never jumps.
-      const blend = Math.min(1, Math.max(0, (p.forward - 300) / 150));
-      const tx = p.x + (-0.35 + (-0.42 + 0.35) * blend) * pr;
-      const ty = p.y + (0.18 + (0.55 - 0.18) * blend) * pr;
-      const wobble = Math.sin(timeSec * 17) * 3;
       const e = shipEmitterScreen(ship, harvest, timeSec);
-      ctx.save();
-      // A dark under-stroke keeps the gold readable on bright faces
-      // (lava fields, flame light) without moving the beam: same
-      // origin, same contact, same width family.
-      ctx.strokeStyle = 'rgba(24,12,0,0.4)';
-      ctx.lineWidth = 21;
-      ctx.beginPath();
-      ctx.moveTo(e.x + wobble, e.y);
-      ctx.lineTo(tx, ty);
-      ctx.stroke();
-      // The harvest as a volume: fuller than the scan, its bands
-      // travelling home from planet to ship with the pay motes.
-      beamVolume(ctx, e.x + wobble, e.y, tx, ty, 13, 17, [255, 205, 80], timeSec, 4, -1, 0.42, 3.2, '255,240,190');
-      // Pay rides the beam home: gold motes climbing from planet to ship.
-      for (let k = 0; k < 5; k += 1) {
-        const t = ((timeSec * 0.7 + k / 5) % 1);
-        const mx = tx + (e.x - tx) * t;
-        const my = ty + (e.y - ty) * t;
-        ctx.fillStyle = `rgba(255,214,90,${0.9 - t * 0.5})`;
-        ctx.beginPath();
-        ctx.arc(mx, my, 4 - t * 2, 0, Math.PI * 2);
-        ctx.fill();
+      let dx = e.x - p.x;
+      let dy = e.y - p.y;
+      const dl = Math.hypot(dx, dy);
+      if (dl > 1) {
+        // One geometry for both cases: the contact is the rim
+        // point on the centre→emitter axis. Outside the disc that
+        // is the near rim; inside it (the emitter often projects
+        // onto the face at harvest range) it is the rim the beam
+        // reaches outward — either way the beam ends AT the edge
+        // and never spears the centre or the far side.
+        dx /= dl; dy /= dl;
+        drawHarvestBeam(ctx, e.x, e.y, p.x + dx * discR * 0.98, p.y + dy * discR * 0.98, harvest.channelProgress, timeSec);
       }
+      ctx.save();
       // Channel progress ring on the world, with the same dark
       // under-stroke so the arc reads against bright backgrounds.
       ctx.strokeStyle = 'rgba(24,12,0,0.45)';
@@ -2523,19 +2616,35 @@ function drawBeams(ctx, ship, harvest, timeSec) {
       ctx.restore();
     }
   }
-  // Floating pay numbers drift up from the world they came from.
+  // Floating pay numbers drift up from the world they came from —
+  // or, for a completed harvest, from the rim point the beam
+  // struck (the floater carries its world and rim direction).
   for (const fp of harvest.floatingPays) {
     const p = projectToScreen(ship, fp.x, fp.y);
     if (!p.visible) continue;
+    let ax = p.x;
+    let ay = p.y;
+    if (fp.world && fp.rimX !== undefined) {
+      const pe = projectToScreen(ship, fp.world.x + fp.rimX * 100, fp.world.y + fp.rimY * 100);
+      let sx = pe.x - p.x;
+      let sy = pe.y - p.y;
+      const sl = Math.hypot(sx, sy);
+      if (sl > 0) {
+        sx /= sl; sy /= sl;
+        const discR = PLANET_RADIUS[fp.world.type] * p.scale;
+        ax = p.x + sx * (discR + 26);
+        ay = p.y + sy * (discR + 26);
+      }
+    }
     ctx.save();
     ctx.globalAlpha = Math.min(1, fp.life);
     ctx.font = 'bold 38px monospace';
     ctx.textAlign = 'center';
     ctx.lineWidth = 6;
     ctx.strokeStyle = 'rgba(6,8,20,0.85)';
-    ctx.strokeText(fp.text, p.x, p.y - (2.2 - fp.life) * 60);
+    ctx.strokeText(fp.text, ax, ay - (2.2 - fp.life) * 60);
     ctx.fillStyle = '#ffd65a';
-    ctx.fillText(fp.text, p.x, p.y - (2.2 - fp.life) * 60);
+    ctx.fillText(fp.text, ax, ay - (2.2 - fp.life) * 60);
     ctx.restore();
   }
 }
