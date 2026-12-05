@@ -135,12 +135,19 @@ function paintFarPanorama(seed) {
       const cloud = clamp01((n1 - 0.36) * 1.6 + (warp - 0.5) * 0.3);
       const wisp = clamp01((n2 - 0.58) * 2.2);
       const i = (y * PANO_W + x) * 4;
-      let rr = 6 + cloud * 26 + wisp * 44;
-      let gg = 7 + cloud * 17 + wisp * 20;
-      let bb = 19 + cloud * 62 + wisp * 62;
+      // Colour grade (environment Step 5): the voids sink darker
+      // so the lit structure stands off them, cloud and wisp
+      // colours run more saturated, and a warm amber field — the
+      // same warp field read the other way — gilds some regions
+      // like distant star-forming dust, so the still sky carries
+      // two hues instead of one.
+      const warm = clamp01((warp - 0.56) * 2.4) * cloud;
+      let rr = 4 + cloud * 30 + wisp * 56 + warm * 46;
+      let gg = 5 + cloud * 15 + wisp * 24 + warm * 22;
+      let bb = 13 + cloud * 84 + wisp * 88 + warm * 6;
       const violet = clamp01((n1 - 0.54) * 1.9);
-      rr += violet * 32;
-      bb += violet * 22;
+      rr += violet * 38;
+      bb += violet * 26;
       img.data[i] = Math.min(255, rr);
       img.data[i + 1] = Math.min(255, gg);
       img.data[i + 2] = Math.min(255, bb);
@@ -172,12 +179,12 @@ function paintMidPanorama(seed) {
       const hueMix = wrapH(u * 0.7 + 55, v * 2 + 9, 2, 11.2, t);
       const i = (y * PANO_W + x) * 4;
       // Indigo filaments shading toward magenta; never a signal hue.
-      // Kept thin and faint: structure over the far layer, never a
-      // second sky that fills the frame.
-      img.data[i] = 74 + hueMix * 88;
-      img.data[i + 1] = 62 + hueMix * 30;
-      img.data[i + 2] = 148 - hueMix * 18;
-      img.data[i + 3] = Math.min(120, fil * 130);
+      // Kept thin: structure over the far layer, never a second sky
+      // that fills the frame. (Strength lifted in the Step 5 grade.)
+      img.data[i] = 66 + hueMix * 104;
+      img.data[i + 1] = 54 + hueMix * 34;
+      img.data[i + 2] = 158 - hueMix * 22;
+      img.data[i + 3] = Math.min(150, fil * 160);
     }
   }
   ctx.putImageData(img, 0, 0);
@@ -192,7 +199,38 @@ function paintMidPanorama(seed) {
     for (const ox of [0, -PANO_W, PANO_W]) {
       if (ox !== 0 && kx + ox - kr > 0 && kx + ox + kr < PANO_W) continue;
       const grad = ctx.createRadialGradient(kx + ox, ky, 0, kx + ox, ky, kr);
-      grad.addColorStop(0, 'rgba(168,150,255,0.13)');
+      // Every third knot runs warm (Step 5 grade): the filament
+      // field gains a second hue at its gathering points.
+      grad.addColorStop(0, k % 3 === 2 ? 'rgba(255,178,110,0.11)' : 'rgba(168,150,255,0.16)');
+      grad.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(kx + ox - kr, ky - kr, kr * 2, kr * 2);
+    }
+  }
+  return c;
+}
+
+function paintNebulaGlow(seed) {
+  // The breathing colour wash (environment Step 5): a transparent
+  // panorama of large, soft colour fields — violet and warm amber
+  // — baked once per sector and drawn over the structure layers
+  // at a slowly breathing strength. The colour is in every still;
+  // the breathing only varies how much. Wrap-safe like the knots.
+  const c = document.createElement('canvas');
+  c.width = PANO_W;
+  c.height = PANO_H;
+  const ctx = c.getContext('2d');
+  const rng = mulberry32(seed ^ 0x77c3);
+  for (let k = 0; k < 12; k += 1) {
+    const kx = rng() * PANO_W;
+    const ky = PANO_H * (0.15 + rng() * 0.7);
+    const kr = 180 + rng() * 240;
+    const warm = k % 3 === 1;
+    const a = 0.10 + rng() * 0.06;
+    for (const ox of [0, -PANO_W, PANO_W]) {
+      if (ox !== 0 && kx + ox - kr > 0 && kx + ox + kr < PANO_W) continue;
+      const grad = ctx.createRadialGradient(kx + ox, ky, 0, kx + ox, ky, kr);
+      grad.addColorStop(0, warm ? `rgba(255,170,100,${a * 0.85})` : `rgba(150,120,255,${a})`);
       grad.addColorStop(1, 'rgba(0,0,0,0)');
       ctx.fillStyle = grad;
       ctx.fillRect(kx + ox - kr, ky - kr, kr * 2, kr * 2);
@@ -208,7 +246,12 @@ function sectorNebula(game) {
   let entry = nebulaCache.get(key);
   if (!entry) {
     const seed = hashString(`neb|${key}`);
-    entry = { far: paintFarPanorama(seed), mid: paintMidPanorama(seed ^ 0x51ab) };
+    entry = {
+      far: paintFarPanorama(seed),
+      mid: paintMidPanorama(seed ^ 0x51ab),
+      glow: paintNebulaGlow(seed),
+      phase: (seed % 628) / 100,
+    };
     nebulaCache.set(key, entry);
     if (nebulaCache.size > 3) nebulaCache.delete(nebulaCache.keys().next().value);
   }
@@ -284,12 +327,19 @@ function drawNearWisps(ctx, ship) {
   ctx.globalAlpha = 1;
 }
 
-function drawNebula(ctx, game) {
+function drawNebula(ctx, game, timeSec) {
   const { ship, dive, wall } = game;
   const layers = sectorNebula(game);
   const yOff = -50 + Math.min(30, Math.hypot(ship.x, ship.y) * 0.004);
   drawPanoLayer(ctx, layers.far, nebulaLayerScroll('far', ship), yOff);
   drawPanoLayer(ctx, layers.mid, nebulaLayerScroll('mid', ship), yOff);
+  // The breathing colour wash rides the mid layer's scroll, so it
+  // never swims against the structure it tints.
+  const breath = 0.62 + 0.38 * (0.5 + 0.5 * Math.sin(timeSec * 0.35 + layers.phase));
+  ctx.save();
+  ctx.globalAlpha = breath;
+  drawPanoLayer(ctx, layers.glow, nebulaLayerScroll('mid', ship), yOff);
+  ctx.restore();
   drawNearWisps(ctx, ship);
   // Dark space held around the active target: a soft local dim over
   // the sky layers only (worlds, the star, and the wall are drawn
@@ -514,6 +564,25 @@ function paintDustSprite(item) {
   return c;
 }
 
+// Catch-light sprites (environment Step 6): two baked radial
+// flashes — pale starlight, warm firelight — shared by every
+// tumbling fragment.
+function paintGlintSprite(rgb) {
+  const c = document.createElement('canvas');
+  c.width = 48;
+  c.height = 48;
+  const ctx = c.getContext('2d');
+  const grad = ctx.createRadialGradient(24, 24, 1, 24, 24, 23);
+  grad.addColorStop(0, `rgba(${rgb},0.85)`);
+  grad.addColorStop(0.4, `rgba(${rgb},0.28)`);
+  grad.addColorStop(1, `rgba(${rgb},0)`);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 48, 48);
+  return c;
+}
+const glintCool = paintGlintSprite('216,230,255');
+const glintWarm = paintGlintSprite('255,186,102');
+
 const debris = [];
 {
   const rng = mulberry32(4242);
@@ -628,12 +697,25 @@ function drawDebris(ctx, ship, dt, game) {
     const tt = Math.max(0, Math.min(1, ((px - b.x1) * vx + (py - b.y1) * vy) / L2));
     return Math.hypot(px - (b.x1 + vx * tt), py - (b.y1 + vy * tt));
   };
+  const wallR = game ? game.wall.radius : Infinity;
   for (const rock of debris) {
     const wrap = rock.wrap || 2600;
     if (rock.x - ship.x > wrap) rock.x -= wrap * 2;
     if (rock.x - ship.x < -wrap) rock.x += wrap * 2;
     if (rock.y - ship.y > wrap) rock.y -= wrap * 2;
     if (rock.y - ship.y < -wrap) rock.y += wrap * 2;
+    // Slow drift (environment Step 6): every fragment creeps on a
+    // seeded velocity derived from its own seed — the shared field
+    // stream is untouched, the wrap keeps the drift bounded, and
+    // the motion is dt-based like the tumble, so it freezes on
+    // pause with everything else.
+    if (rock.dvx === undefined) {
+      const drng = mulberry32(rock.seed ^ 0xd21f);
+      rock.dvx = range(drng, -5, 5);
+      rock.dvy = range(drng, -5, 5);
+    }
+    rock.x += rock.dvx * dt;
+    rock.y += rock.dvy * dt;
     rock.rot += rock.spin * dt;
     const p = projectToScreen(ship, rock.x, rock.y);
     if (!p.visible) continue;
@@ -652,6 +734,24 @@ function drawDebris(ctx, ship, dt, game) {
     ctx.rotate(rock.rot);
     ctx.globalAlpha = Math.min(0.85, alpha);
     ctx.drawImage(rock.sprite, -r - 4 * p.scale, -r - 4 * p.scale, (r + 4 * p.scale) * 2, (r + 4 * p.scale) * 2);
+    // Catch-light (environment Step 6): as a fragment tumbles, its
+    // lit face sweeps past the light and flashes briefly — a sharp
+    // function of the tumble angle and the item's seed. Fragments
+    // near the firefront flash warm and stronger; the rest flash
+    // pale starlight. Additive, capped, and small: a glint, never
+    // a glow that could hide the ship or a marker.
+    if (rock.cls !== 'dust') {
+      const sweep = 0.5 + 0.5 * Math.cos(rock.rot - (rock.seed % 628) / 100);
+      const glint = Math.pow(sweep, 6);
+      if (glint > 0.45) {
+        const prox = wallR === Infinity ? 0 : clamp01(1 - Math.abs(Math.hypot(rock.x, rock.y) - wallR) / 600);
+        const gr = r * (1.6 + 1.8 * glint);
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.globalAlpha = glint * (0.10 + 0.26 * prox);
+        ctx.drawImage(prox > 0.35 ? glintWarm : glintCool, -gr, -gr, gr * 2, gr * 2);
+        ctx.globalCompositeOperation = 'source-over';
+      }
+    }
     ctx.restore();
   }
   ctx.globalAlpha = 1;
@@ -1299,6 +1399,29 @@ function paintPlanetSprite(world) {
   ctx.fillRect(0, 0, size, size);
   ctx.restore();
 
+  // Terminator overlay (environment Step 1): a soft day/night
+  // division along the light axis, clipped to the disc and baked
+  // over the surface, so every type — not only the living worlds
+  // with their hard per-pixel terminator — reads as a lit sphere:
+  // the night side deepens toward the dark limb, the band at the
+  // terminator stays soft, the day side is untouched. Self-lit
+  // worlds (ember, forge) take it at half strength so their lava
+  // and furnace glow keep reading through the night side.
+  const termStrength = (world.type === 'ember' || world.type === 'forge') ? 0.5 : 1;
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(cx, cy, R, 0, Math.PI * 2);
+  ctx.clip();
+  const tg = ctx.createLinearGradient(cx - LX * R, cy - LY * R, cx + LX * R, cy + LY * R);
+  tg.addColorStop(0, `rgba(2,3,12,${0.42 * termStrength})`);
+  tg.addColorStop(0.42, `rgba(2,3,12,${0.30 * termStrength})`);
+  tg.addColorStop(0.56, `rgba(2,3,12,${0.10 * termStrength})`);
+  tg.addColorStop(0.68, 'rgba(2,3,12,0)');
+  tg.addColorStop(1, 'rgba(2,3,12,0)');
+  ctx.fillStyle = tg;
+  ctx.fillRect(cx - R, cy - R, R * 2, R * 2);
+  ctx.restore();
+
   // Forge spires: shaded rock teeth on the silhouette.
   if (type.silhouette === 'spiked' && world.type !== 'forge') {
     for (let k = 0; k < 15; k += 1) {
@@ -1327,35 +1450,77 @@ function paintPlanetSprite(world) {
     }
   }
 
-  // Atmosphere rim: a thin lit edge plus a faint outer halo.
-  ctx.save();
-  const halo = ctx.createRadialGradient(cx, cy, R * 0.98, cx, cy, R * 1.1);
+  // Atmosphere rim: a thin lit edge plus a faint outer halo —
+  // painted on its OWN cached layer (environment Step 1), not into
+  // the face, so a later step can breathe its intensity per frame
+  // without rebaking the planet. drawWorld composites it over the
+  // face, under the ring's front half.
+  const rim = document.createElement('canvas');
+  rim.width = size;
+  rim.height = size;
+  const rctx = rim.getContext('2d');
+  rctx.save();
+  const halo = rctx.createRadialGradient(cx, cy, R * 0.98, cx, cy, R * 1.1);
   halo.addColorStop(0, 'rgba(0,0,0,0)');
   halo.addColorStop(0.55, `rgba(${STAR_RIM[0]},${STAR_RIM[1]},${STAR_RIM[2]},0.17)`);
   halo.addColorStop(1, 'rgba(0,0,0,0)');
-  ctx.fillStyle = halo;
-  ctx.fillRect(0, 0, size, size);
-  ctx.beginPath();
-  ctx.arc(cx, cy, R - 1, 0, Math.PI * 2);
-  ctx.strokeStyle = type.cloud;
-  ctx.globalAlpha = 0.6;
-  ctx.lineWidth = 4;
-  ctx.stroke();
+  rctx.fillStyle = halo;
+  rctx.fillRect(0, 0, size, size);
+  rctx.beginPath();
+  rctx.arc(cx, cy, R - 1, 0, Math.PI * 2);
+  rctx.strokeStyle = type.cloud;
+  rctx.globalAlpha = 0.6;
+  rctx.lineWidth = 4;
+  rctx.stroke();
   // The bright limb: the rim blazes where the light grazes it, like the
   // cyan edge on the Earth reference. Centred on the light's direction.
   const lang = Math.atan2(LY, LX);
-  ctx.globalAlpha = 0.22;
-  ctx.lineWidth = 9;
-  ctx.beginPath();
-  ctx.arc(cx, cy, R - 1, lang - 1.15, lang + 1.15);
-  ctx.stroke();
-  ctx.globalAlpha = 0.9;
-  ctx.lineWidth = 3;
-  ctx.strokeStyle = world.type === 'ocean' ? '#8fe3ff' : type.cloud;
-  ctx.beginPath();
-  ctx.arc(cx, cy, R - 1, lang - 1.15, lang + 1.15);
-  ctx.stroke();
-  ctx.restore();
+  rctx.globalAlpha = 0.22;
+  rctx.lineWidth = 9;
+  rctx.beginPath();
+  rctx.arc(cx, cy, R - 1, lang - 1.15, lang + 1.15);
+  rctx.stroke();
+  rctx.globalAlpha = 0.9;
+  rctx.lineWidth = 3;
+  rctx.strokeStyle = world.type === 'ocean' ? '#8fe3ff' : type.cloud;
+  rctx.beginPath();
+  rctx.arc(cx, cy, R - 1, lang - 1.15, lang + 1.15);
+  rctx.stroke();
+  rctx.restore();
+
+  // Cloud layer (environment Step 2): the living worlds' cloud
+  // swirls on their own cached canvas, so drawWorld can turn them
+  // slowly over the face. It samples the SAME swirl field the face
+  // pass uses, shaded by the same light, at low alpha — the drift
+  // reads as weather, and the slow turn never fights the baked
+  // terminator. Baked once, like every layer here.
+  let cloud = null;
+  if (surf.cloud) {
+    cloud = document.createElement('canvas');
+    cloud.width = size;
+    cloud.height = size;
+    const cg = cloud.getContext('2d');
+    const cimg = cg.createImageData(size, size);
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) {
+        const dx = (x - cx) / R;
+        const dy = (y - cy) / R;
+        const d2 = dx * dx + dy * dy;
+        if (d2 > 1) continue;
+        const nz = Math.sqrt(1 - d2);
+        const diff = Math.max(0, dx * LX + dy * LY + nz * 0.62);
+        const swirl = fbmCloud(dx * 3 + dy * 1.4 + o3, dy * 3 - dx * 0.8, 3);
+        const cover = Math.min(1, Math.max(0, (swirl - 0.52) / 0.3));
+        if (cover <= 0) continue;
+        const i = (y * size + x) * 4;
+        cimg.data[i] = 232;
+        cimg.data[i + 1] = 242;
+        cimg.data[i + 2] = 255;
+        cimg.data[i + 3] = cover * (0.06 + 0.22 * diff) * 255;
+      }
+    }
+    cg.putImageData(cimg, 0, 0);
+  }
 
   // Ring, front half: the part of the ring that passes in front of the
   // disc, clipped to the ring's own lower half in ring space.
@@ -1374,7 +1539,7 @@ function paintPlanetSprite(world) {
     strokeRing(fx2);
     fx2.restore();
   }
-  return { main, front };
+  return { main, front, rim, cloud };
 }
 
 export function getPlanetSprite(world) {
@@ -1627,12 +1792,56 @@ function drawWorld(ctx, ship, world, showLabels, target, timeSec) {
   ctx.translate(p.x, p.y);
   ctx.rotate(faceRot);
   ctx.drawImage(taken ? getTakenSprite(world) : sprite.main, -box / 2, -box / 2, box, box);
+  // Environment Step 2: the living layers move. Every phase and
+  // speed derives from the world's seed and the game clock — pure
+  // functions of (seed, timeSec), no per-frame allocation, and
+  // frozen while the game is paused, because timeSec is
+  // accumulated game time. Taken worlds keep their still,
+  // drained treatment: no cloud, no rim, no pulse.
+  let wphase = 0;
+  if (!taken) {
+    const wseed = hashString(`${world.name}|${world.id}|anim`);
+    wphase = (wseed % 628) / 100;
+    if (sprite.cloud) {
+      // Cloud drift: the swirl layer turns slowly over the face,
+      // a full turn in roughly twenty minutes.
+      const cAng = timeSec * 0.006 * (0.8 + 0.4 * (((wseed >> 3) % 100) / 100)) + wphase;
+      ctx.save();
+      ctx.rotate(cAng);
+      ctx.globalAlpha = effAlpha * 0.9;
+      ctx.drawImage(sprite.cloud, -box / 2, -box / 2, box, box);
+      ctx.restore();
+    }
+    if (sprite.rim) {
+      // Rim breathing: the atmosphere layer's intensity pulses
+      // gently (±8%), turning a hair against the clouds so the
+      // layers carry a slight parallax.
+      const breath = 0.84 + 0.16 * (0.5 + 0.5 * Math.sin(timeSec * 0.45 + wphase * 1.7));
+      ctx.save();
+      ctx.rotate(-timeSec * 0.002 + wphase * 0.1);
+      ctx.globalAlpha = effAlpha * breath;
+      ctx.drawImage(sprite.rim, -box / 2, -box / 2, box, box);
+      ctx.restore();
+    }
+    ctx.globalAlpha = effAlpha;
+  }
   if (sprite.front) ctx.drawImage(sprite.front, -box / 2, -box / 2, box, box);
   // Detail reveals itself as the disc grows: full by ~190 px radius.
   const detailAlpha = taken ? 0 : clamp01((radius - 80) / 110);
   if (detailAlpha > 0.01) {
     ctx.globalAlpha = effAlpha * detailAlpha;
     ctx.drawImage(getDetailSprite(world), -box / 2, -box / 2, box, box);
+    // Ember and forge detail is emissive — vent cracks and work
+    // lights — and pulses on the game clock through an additive
+    // re-draw of the same cached layer (peak +18%, floored +2%).
+    if (world.type === 'ember' || world.type === 'forge') {
+      const pulse = 0.10 + 0.08 * Math.sin(timeSec * 1.3 + wphase);
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.globalAlpha = effAlpha * detailAlpha * pulse;
+      ctx.drawImage(getDetailSprite(world), -box / 2, -box / 2, box, box);
+      ctx.restore();
+    }
   }
   ctx.restore();
   if (taken) {
@@ -1784,11 +1993,96 @@ const flameBlobs = [];
   }
 }
 
+// Smoke blob sprite (environment Step 7 guard pass): the wall's
+// smoke used to build a fresh radial gradient per blob per frame.
+// One baked sprite with the same falloff replaces them all — the
+// per-frame smoke path is now drawImage only.
+const smokeSprite = (() => {
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 256;
+  const sctx = c.getContext('2d');
+  const g = sctx.createRadialGradient(128, 128, 0, 128, 128, 128);
+  g.addColorStop(0, 'rgba(24,10,10,0.34)');
+  g.addColorStop(1, 'rgba(24,10,10,0)');
+  sctx.fillStyle = g;
+  sctx.fillRect(0, 0, 256, 256);
+  return c;
+})();
+
 const embers = [];
 {
   const rng = mulberry32(777);
   for (let i = 0; i < 46; i += 1) {
     embers.push({ aOff: range(rng, -1.4, 1.4), ph: rng(), speed: range(rng, 0.5, 1.4), size: range(rng, 1.5, 3.6) });
+  }
+}
+
+// Ember glow sprite (environment Step 4): one baked radial glow
+// shared by every spark in the fixed ember pool.
+const emberGlow = (() => {
+  const c = document.createElement('canvas');
+  c.width = 48;
+  c.height = 48;
+  const g2 = c.getContext('2d');
+  const g = g2.createRadialGradient(24, 24, 1, 24, 24, 23);
+  g.addColorStop(0, 'rgba(255,240,200,0.9)');
+  g.addColorStop(0.35, 'rgba(255,180,80,0.5)');
+  g.addColorStop(1, 'rgba(255,120,30,0)');
+  g2.fillStyle = g;
+  g2.fillRect(0, 0, 48, 48);
+  return c;
+})();
+
+// Flame tongues (environment Step 3): pre-baked flame strips in a
+// few seeded variants — tapered, curved silhouettes with the heat
+// gradient baked in — plus a fixed table of world-space anchors,
+// so each tongue stays attached to the same stretch of front as
+// the camera moves and the wall expands. Per frame the tongues
+// are plain drawImage calls: no gradients, no allocation.
+const tongueSprites = [];
+{
+  const rng = mulberry32(90210);
+  for (let v = 0; v < 5; v += 1) {
+    const c = document.createElement('canvas');
+    c.width = 256;
+    c.height = 128;
+    const bctx = c.getContext('2d');
+    const bend = range(rng, -16, 16);
+    const fat = range(rng, 0.8, 1.15);
+    const shape = (scale, alpha) => {
+      const g = bctx.createLinearGradient(6, 64, 250, 64);
+      g.addColorStop(0, `rgba(255,238,180,${0.95 * alpha})`);
+      g.addColorStop(0.35, `rgba(255,166,54,${0.75 * alpha})`);
+      g.addColorStop(0.75, `rgba(255,102,26,${0.38 * alpha})`);
+      g.addColorStop(1, 'rgba(255,80,16,0)');
+      bctx.fillStyle = g;
+      bctx.beginPath();
+      bctx.moveTo(6, 64 - 10 * scale);
+      bctx.bezierCurveTo(60, 64 - 40 * fat * scale, 150, 64 - 26 * scale + bend * 0.4, 250, 64 + bend * scale);
+      bctx.bezierCurveTo(150, 64 + 24 * scale + bend * 0.4, 60, 64 + 38 * fat * scale, 6, 64 + 10 * scale);
+      bctx.closePath();
+      bctx.fill();
+    };
+    shape(1.18, 0.35); // soft outer body
+    shape(0.82, 0.9); // bright core
+    tongueSprites.push(c);
+  }
+}
+
+const tongueAnchors = [];
+{
+  const rng = mulberry32(424243);
+  let a = 0;
+  while (a < Math.PI * 2) {
+    a += range(rng, 0.028, 0.075);
+    tongueAnchors.push({
+      ang: a,
+      variant: Math.floor(rng() * tongueSprites.length) % tongueSprites.length,
+      len: range(rng, 0.75, 1.3),
+      wid: range(rng, 0.8, 1.25),
+      phase: rng() * Math.PI * 2,
+    });
   }
 }
 
@@ -1834,11 +2128,7 @@ function drawSupernovaWall(ctx, ship, wall, timeSec) {
     const sx = p.x + (toStarX / tl) * 60 * p.scale + wob;
     const sy = p.y + (toStarY / tl) * 60 * p.scale;
     const r = Math.max(8, 150 * p.scale);
-    const g = ctx.createRadialGradient(sx, sy, 0, sx, sy, r);
-    g.addColorStop(0, 'rgba(24,10,10,0.34)');
-    g.addColorStop(1, 'rgba(24,10,10,0)');
-    ctx.fillStyle = g;
-    ctx.fillRect(sx - r, sy - r, r * 2, r * 2);
+    ctx.drawImage(smokeSprite, sx - r, sy - r, r * 2, r * 2);
   }
   // The burning body: continuous strokes, deep red out to bright core.
   // The front's face: a shaded shoulder on the side that faces the
@@ -1901,31 +2191,58 @@ function drawSupernovaWall(ctx, ship, wall, timeSec) {
   blobLayer(2, flameBlobs[0], 118, 0.35, 1.7);
   blobLayer(3, flameBlobs[1], 92, 0.45, 2.3);
   blobLayer(5, flameBlobs[2], 44, 0.5, 3.1);
-  // Tongues: elongated flames licking away from the star, outward.
-  for (let i = 1; i < points.length; i += 6) {
+  // Heat shimmer (environment Step 4): the deep glow layer drawn
+  // once more along the front, offset a few pixels along the
+  // outward direction with the offset oscillating per point, so
+  // the halo wobbles like hot air. Cached sprite and arithmetic
+  // offsets only — no pixel displacement, no shaders, no
+  // readback — and it stays bound to the front.
+  ctx.globalAlpha = 0.32;
+  for (let i = 0; i < points.length; i += 3) {
     const p = points[i];
-    let dx = p.x - starP.x;
-    let dy = p.y - starP.y;
-    const dl = Math.hypot(dx, dy) || 1;
-    dx /= dl;
-    dy /= dl;
-    const len = Math.max(6, 130 * p.scale * (0.7 + 0.5 * Math.sin(i * 0.53 + timeSec * 2.6)));
-    const wid = len * 0.34;
-    const tipX = p.x + dx * len;
-    const tipY = p.y + dy * len;
-    const grad = ctx.createLinearGradient(p.x, p.y, tipX, tipY);
-    grad.addColorStop(0, 'rgba(255,178,64,0.75)');
-    grad.addColorStop(0.6, 'rgba(255,110,26,0.4)');
-    grad.addColorStop(1, 'rgba(255,80,16,0)');
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.moveTo(p.x - dy * wid, p.y + dx * wid);
-    ctx.lineTo(tipX, tipY);
-    ctx.lineTo(p.x + dy * wid, p.y - dx * wid);
-    ctx.closePath();
-    ctx.fill();
+    let ux = p.x - starP.x;
+    let uy = p.y - starP.y;
+    const ul = Math.hypot(ux, uy) || 1;
+    ux /= ul;
+    uy /= ul;
+    const wob = Math.sin(timeSec * 2.2 + i * 0.8) * 7 * p.scale;
+    const r = Math.max(3, 132 * p.scale);
+    ctx.drawImage(flameBlobs[0], p.x + ux * wob - r, p.y + uy * wob - r, r * 2, r * 2);
   }
-  // Embers thrown off the front, drifting outward and fading.
+  ctx.globalAlpha = 1;
+  // Tongues: pre-baked flame strips on seeded world-space anchors,
+  // licking away from the star, outward. Each base sits on the
+  // boiling edge (the front's own displacement), each length
+  // breathes slowly on its own phase, and a slow global pulse
+  // rides on top — no per-frame gradients, alpha capped per tongue.
+  const wallPulse = 0.9 + 0.1 * Math.sin(timeSec * 0.5);
+  for (const t of tongueAnchors) {
+    const p = projectToScreen(ship, Math.cos(t.ang) * wall.radius, Math.sin(t.ang) * wall.radius);
+    if (!p.visible) continue;
+    let ux = p.x - starP.x;
+    let uy = p.y - starP.y;
+    const ul = Math.hypot(ux, uy) || 1;
+    ux /= ul;
+    uy /= ul;
+    const boil = Math.sin(t.ang * 22 + timeSec * 1.35) * 11 + Math.sin(t.ang * 47 - timeSec * 2.15) * 6.5;
+    const bx = p.x + ux * boil * p.scale;
+    const by = p.y + uy * boil * p.scale;
+    if (bx < -320 || bx > VIEW_W + 320 || by < -320 || by > VIEW_H + 320) continue;
+    const flick = 0.84 + 0.16 * Math.sin(timeSec * 1.1 + t.phase);
+    const len = Math.max(8, 210 * t.len * flick * p.scale);
+    const wid = len * 0.52 * t.wid;
+    ctx.save();
+    ctx.translate(bx, by);
+    ctx.rotate(Math.atan2(uy, ux));
+    ctx.globalAlpha = 0.85 * wallPulse;
+    ctx.drawImage(tongueSprites[t.variant], 0, -wid / 2, len, wid);
+    ctx.restore();
+  }
+  // Embers thrown off the front, drifting outward and fading
+  // (environment Step 4): the fixed seeded pool renders as a baked
+  // glow sprite around a hot core, brightness flickering per ember
+  // on its own seeded phase. Pool size, seeds and trajectories are
+  // unchanged; alpha is capped per ember.
   ctx.fillStyle = '#ffc46b';
   for (const e of embers) {
     const life = (timeSec * 0.14 * e.speed + e.ph) % 1;
@@ -1933,7 +2250,11 @@ function drawSupernovaWall(ctx, ship, wall, timeSec) {
     const rr = wall.radius + life * 700;
     const p = projectToScreen(ship, Math.cos(a) * rr, Math.sin(a) * rr);
     if (!p.visible) continue;
-    ctx.globalAlpha = (1 - life) * 0.85;
+    const fade = 1 - life;
+    const glowR = Math.max(2, e.size * p.scale * 5);
+    ctx.globalAlpha = fade * 0.5 * (0.7 + 0.3 * Math.sin(timeSec * 3 + e.ph * 17));
+    ctx.drawImage(emberGlow, p.x - glowR, p.y - glowR, glowR * 2, glowR * 2);
+    ctx.globalAlpha = fade * 0.85;
     ctx.beginPath();
     ctx.arc(p.x, p.y, Math.max(0.7, e.size * p.scale), 0, Math.PI * 2);
     ctx.fill();
@@ -2297,6 +2618,15 @@ export function drawShip(ctx, ship, harvest, timeSec) {
   // On top: the emissive cores, then the ring's breathing pulse.
   ctx.globalCompositeOperation = 'lighter';
   ctx.drawImage(shipArt.emissive, x, y, w, h);
+  // While the beam channels, the emitter blister glints — the
+  // beam's source made visible on the hull, in the same additive
+  // pass as the emissive cores, pulsing on the game clock.
+  if (harvest && harvest.channelWorld) {
+    ensureBeamSprites();
+    ctx.globalAlpha = 0.45 + 0.25 * Math.sin(timeSec * 23);
+    ctx.drawImage(emitterGlintSprite, EMITTER_LOCAL.x - 22, EMITTER_LOCAL.y - 22, 44, 44);
+    ctx.globalAlpha = 1;
+  }
   ctx.globalAlpha = 0.15 + 0.05 * Math.sin(timeSec * 2.1);
   ctx.drawImage(ringPulseSprite, x, y, w, h);
   ctx.globalAlpha = 1;
@@ -2328,6 +2658,121 @@ export function drawShipLabel(ctx, art, totalAngle) {
 }
 
 // --- Beams ------------------------------------------------------------------
+
+// --- Harvest beam sprites ----------------------------------------------
+// The channel beam is drawn from sprites baked once and reused:
+// a soft gold glow (the tether), a bright core that grows with
+// channel progress, one pulse blob that rides the core toward the
+// world, and a radial dot for the contact glow at the rim. Each is
+// painted pointing +x with its origin at the left-centre, so a
+// frame draw is one translate/rotate/stretch per layer. Additive
+// blending with capped alphas; flicker comes from the game clock.
+// No per-frame painting, no shadowBlur, no random values.
+let beamGlowSprite = null;
+let beamCoreSprite = null;
+let beamPulseSprite = null;
+let beamDotSprite = null;
+let emitterGlintSprite = null;
+
+function beamStrip(width, height, stops) {
+  const c = document.createElement('canvas');
+  c.width = width;
+  c.height = height;
+  const g = c.getContext('2d');
+  const hg = g.createLinearGradient(0, 0, width, 0);
+  for (const [at, col] of stops) hg.addColorStop(at, col);
+  g.fillStyle = hg;
+  g.fillRect(0, 0, width, height);
+  const vg = g.createLinearGradient(0, 0, 0, height);
+  vg.addColorStop(0, 'rgba(0,0,0,0)');
+  vg.addColorStop(0.5, 'rgba(0,0,0,1)');
+  vg.addColorStop(1, 'rgba(0,0,0,0)');
+  g.globalCompositeOperation = 'destination-in';
+  g.fillStyle = vg;
+  g.fillRect(0, 0, width, height);
+  return c;
+}
+
+function beamBlob(size, inner, outer) {
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const g = c.getContext('2d');
+  const rg = g.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+  rg.addColorStop(0, inner);
+  rg.addColorStop(1, outer);
+  g.fillStyle = rg;
+  g.fillRect(0, 0, size, size);
+  return c;
+}
+
+function ensureBeamSprites() {
+  if (beamGlowSprite) return;
+  beamGlowSprite = beamStrip(256, 64, [
+    [0, 'rgba(255,180,70,0)'],
+    [0.12, 'rgba(255,190,80,0.50)'],
+    [1, 'rgba(255,205,90,0.75)'],
+  ]);
+  beamCoreSprite = beamStrip(256, 24, [
+    [0, 'rgba(255,240,200,0)'],
+    [0.10, 'rgba(255,244,205,0.85)'],
+    [1, 'rgba(255,250,220,0.95)'],
+  ]);
+  beamPulseSprite = beamBlob(64, 'rgba(255,246,215,0.95)', 'rgba(255,200,80,0)');
+  beamDotSprite = beamBlob(64, 'rgba(255,230,160,0.9)', 'rgba(255,190,70,0)');
+  emitterGlintSprite = beamBlob(64, 'rgba(255,250,225,1)', 'rgba(255,210,100,0)');
+}
+
+// The channel beam itself: a dim tether over the full span, a
+// bright core that grows from the emitter toward the world as
+// channelProgress runs 0→1, and one restrained pulse riding the
+// span toward the world. Drawn additively; the caller restores
+// state. Endpoints are recomputed by the caller every frame, so
+// the beam follows the ship without detaching.
+// The beam's contact geometry, as a pure function so it can be
+// unit-tested: the rim point on the centre-to-emitter axis at
+// 0.98 of the disc radius. One geometry for both cases — outside
+// the disc it is the near rim; inside it (the emitter often
+// projects onto the face at harvest range) it is the rim the beam
+// reaches outward. Returns null when the emitter sits (nearly) on
+// the centre, where no direction exists.
+export function beamContactPoint(cx, cy, discR, ex, ey) {
+  const dx = ex - cx;
+  const dy = ey - cy;
+  const dl = Math.hypot(dx, dy);
+  if (dl <= 1) return null;
+  return { x: cx + (dx / dl) * discR * 0.98, y: cy + (dy / dl) * discR * 0.98 };
+}
+
+function drawHarvestBeam(ctx, x1, y1, x2, y2, progress, timeSec) {
+  ensureBeamSprites();
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const len = Math.hypot(dx, dy);
+  if (len < 4) return;
+  const ang = Math.atan2(dy, dx);
+  const flick = 0.92 + 0.08 * Math.sin(timeSec * 23 + len * 0.05);
+  const prog = Math.min(1, Math.max(0, progress));
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.translate(x1, y1);
+  ctx.rotate(ang);
+  ctx.globalAlpha = 0.30 * flick;
+  ctx.drawImage(beamGlowSprite, 0, -32, len, 64);
+  const coreLen = Math.max(2, len * prog);
+  ctx.globalAlpha = 0.78 * flick;
+  ctx.drawImage(beamCoreSprite, 0, -12, coreLen, 24);
+  const pt = (timeSec * 0.85) % 1;
+  ctx.globalAlpha = 0.55 * Math.sin(Math.PI * pt);
+  ctx.drawImage(beamPulseSprite, pt * len * 0.94 - 30, -15, 60, 30);
+  ctx.restore();
+  // Contact glow where the beam meets the rim.
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.globalAlpha = 0.55 * flick;
+  ctx.drawImage(beamDotSprite, x2 - 26, y2 - 26, 52, 52);
+  ctx.restore();
+}
 
 // --- Beam volume ------------------------------------------------------
 // A beam drawn as a tapered volume, not a flat line: a soft glow
@@ -2469,45 +2914,20 @@ function drawBeams(ctx, ship, harvest, timeSec) {
   if (world) {
     const p = projectToScreen(ship, world.x, world.y);
     if (p.visible) {
-      // Harvest beam: gold, thick at the ship, striking the planet's face
-      // off-centre so the streak reads long and diagonal, never a stub.
-      // Deliberately keyed to the RING, not the type: the harvest
-      // effect's geometry (beam contact, progress ring) keeps its
-      // post-Prompt-4 values — the planet stage changed the disc,
-      // not the effects (Denny's ruling on the Prompt 5 boundary).
+      // The channel beam runs from the ship's emitter to the
+      // world's NEAR RIM — the point on the rendered disc's edge
+      // closest to the emitter — and never crosses the face toward
+      // the centre. The disc radius is the one drawWorld renders
+      // (PLANET_RADIUS × projection scale); the progress ring
+      // below stays on the EFFECT_RADIUS circle, as before.
+      const discR = PLANET_RADIUS[world.type] * p.scale;
       const pr = EFFECT_RADIUS[world.ring] * p.scale;
-      // Contact point per the approved design: in harvest range the
-      // beam strikes the face point toward the ship, offset
-      // (-0.35r, +0.18r); farther out it opens to (-0.42r, +0.55r),
-      // blended by forward distance so the point never jumps.
-      const blend = Math.min(1, Math.max(0, (p.forward - 300) / 150));
-      const tx = p.x + (-0.35 + (-0.42 + 0.35) * blend) * pr;
-      const ty = p.y + (0.18 + (0.55 - 0.18) * blend) * pr;
-      const wobble = Math.sin(timeSec * 17) * 3;
       const e = shipEmitterScreen(ship, harvest, timeSec);
-      ctx.save();
-      // A dark under-stroke keeps the gold readable on bright faces
-      // (lava fields, flame light) without moving the beam: same
-      // origin, same contact, same width family.
-      ctx.strokeStyle = 'rgba(24,12,0,0.4)';
-      ctx.lineWidth = 21;
-      ctx.beginPath();
-      ctx.moveTo(e.x + wobble, e.y);
-      ctx.lineTo(tx, ty);
-      ctx.stroke();
-      // The harvest as a volume: fuller than the scan, its bands
-      // travelling home from planet to ship with the pay motes.
-      beamVolume(ctx, e.x + wobble, e.y, tx, ty, 13, 17, [255, 205, 80], timeSec, 4, -1, 0.42, 3.2, '255,240,190');
-      // Pay rides the beam home: gold motes climbing from planet to ship.
-      for (let k = 0; k < 5; k += 1) {
-        const t = ((timeSec * 0.7 + k / 5) % 1);
-        const mx = tx + (e.x - tx) * t;
-        const my = ty + (e.y - ty) * t;
-        ctx.fillStyle = `rgba(255,214,90,${0.9 - t * 0.5})`;
-        ctx.beginPath();
-        ctx.arc(mx, my, 4 - t * 2, 0, Math.PI * 2);
-        ctx.fill();
+      const contact = beamContactPoint(p.x, p.y, discR, e.x, e.y);
+      if (contact) {
+        drawHarvestBeam(ctx, e.x, e.y, contact.x, contact.y, harvest.channelProgress, timeSec);
       }
+      ctx.save();
       // Channel progress ring on the world, with the same dark
       // under-stroke so the arc reads against bright backgrounds.
       ctx.strokeStyle = 'rgba(24,12,0,0.45)';
@@ -2523,19 +2943,35 @@ function drawBeams(ctx, ship, harvest, timeSec) {
       ctx.restore();
     }
   }
-  // Floating pay numbers drift up from the world they came from.
+  // Floating pay numbers drift up from the world they came from —
+  // or, for a completed harvest, from the rim point the beam
+  // struck (the floater carries its world and rim direction).
   for (const fp of harvest.floatingPays) {
     const p = projectToScreen(ship, fp.x, fp.y);
     if (!p.visible) continue;
+    let ax = p.x;
+    let ay = p.y;
+    if (fp.world && fp.rimX !== undefined) {
+      const pe = projectToScreen(ship, fp.world.x + fp.rimX * 100, fp.world.y + fp.rimY * 100);
+      let sx = pe.x - p.x;
+      let sy = pe.y - p.y;
+      const sl = Math.hypot(sx, sy);
+      if (sl > 0) {
+        sx /= sl; sy /= sl;
+        const discR = PLANET_RADIUS[fp.world.type] * p.scale;
+        ax = p.x + sx * (discR + 26);
+        ay = p.y + sy * (discR + 26);
+      }
+    }
     ctx.save();
     ctx.globalAlpha = Math.min(1, fp.life);
     ctx.font = 'bold 38px monospace';
     ctx.textAlign = 'center';
     ctx.lineWidth = 6;
     ctx.strokeStyle = 'rgba(6,8,20,0.85)';
-    ctx.strokeText(fp.text, p.x, p.y - (2.2 - fp.life) * 60);
+    ctx.strokeText(fp.text, ax, ay - (2.2 - fp.life) * 60);
     ctx.fillStyle = '#ffd65a';
-    ctx.fillText(fp.text, p.x, p.y - (2.2 - fp.life) * 60);
+    ctx.fillText(fp.text, ax, ay - (2.2 - fp.life) * 60);
     ctx.restore();
   }
 }
@@ -2544,7 +2980,7 @@ function drawBeams(ctx, ship, harvest, timeSec) {
 
 export function renderFrame(ctx, game, dt, timeSec) {
   const { ship, sector, wall, harvest } = game;
-  drawNebula(ctx, game);
+  drawNebula(ctx, game, timeSec);
   drawStarfield(ctx, ship, timeSec);
   // Scene text (world names, star, gate, beam, floating pay) belongs to
   // the play screen only; the title and end screens draw their own words

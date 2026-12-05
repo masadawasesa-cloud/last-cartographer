@@ -91,10 +91,21 @@ export function completeHarvest(harvest, world, dive, log, run, ship) {
   chargeDiveDrive(dive);
   recordPaid(log, world.name, pay, depthMultiplier(dive));
   recordFound(log, world.discovery);
+  // The pay number anchors at the beam's contact point — the
+  // world's rim toward the ship — not the centre, so it rises from
+  // the edge the beam actually struck. The rim direction is stored
+  // here; the renderer turns it into the exact screen anchor with
+  // the disc's rendered radius (its own table).
+  const rdx = ship.x - world.x;
+  const rdy = ship.y - world.y;
+  const rdl = Math.hypot(rdx, rdy);
   harvest.floatingPays.push({
     x: world.x, y: world.y,
     text: `+${pay.toLocaleString('en-US')}`,
     life: 2.2,
+    world,
+    rimX: rdl > 0 ? rdx / rdl : 0,
+    rimY: rdl > 0 ? rdy / rdl : -1,
   });
   return { world, pay };
 }

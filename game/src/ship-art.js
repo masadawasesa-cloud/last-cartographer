@@ -281,15 +281,18 @@ function paintShipHull(g, rng) {
   radiator([[-142, 78], [-102, 84], [-98, 138], [-138, 132]], '#5a2a20');
   radiator([[-140, -76], [-104, -82], [-108, -116], [-142, -112]], '#3a1c18');
 
-  // -- Directional light wash, clipped to the hull: warm at the bow
-  // (planet and star side), cool shade at the stern — plus the ring's
-  // own cyan spill washing the hull sections beside it.
+  // -- Directional light wash, clipped to the hull: COOLED at the
+  // bow (consensus decision, 6 Dec: a cool hull separates the ship
+  // from the warm lava worlds and the supernova wall, making it
+  // the focal point), cool shade at the stern — plus the ring's
+  // own cyan spill washing the hull sections beside it. Warmth
+  // lives in the rim light and the radiator panels only.
   g.save();
   hullPath();
   g.clip();
   const wash = g.createLinearGradient(175, 0, -175, 0);
-  wash.addColorStop(0, 'rgba(255,176,102,0.30)');
-  wash.addColorStop(0.42, 'rgba(255,176,102,0)');
+  wash.addColorStop(0, 'rgba(168,198,238,0.28)');
+  wash.addColorStop(0.42, 'rgba(168,198,238,0)');
   wash.addColorStop(0.75, 'rgba(16,32,72,0.06)');
   wash.addColorStop(1, 'rgba(16,32,72,0.32)');
   g.fillStyle = wash;
@@ -302,9 +305,9 @@ function paintShipHull(g, rng) {
   g.fillRect(-95, -140, 125, 280);
   g.restore();
   // Hull tint patch: ONE soft cool zone only. Warm tones live in
-  // the rim light, the bow light wash and the radiator panels —
-  // never as broad tint patches across the hull (palette
-  // discipline from the Step 2 review).
+  // the rim light and the radiator panels — never as broad tint
+  // patches across the hull (palette discipline from the Step 2
+  // review; the bow wash itself was cooled on 6 Dec).
   g.save();
   hullPath();
   g.clip();
