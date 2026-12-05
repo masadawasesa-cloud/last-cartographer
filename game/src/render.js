@@ -1299,6 +1299,29 @@ function paintPlanetSprite(world) {
   ctx.fillRect(0, 0, size, size);
   ctx.restore();
 
+  // Terminator overlay (environment Step 1): a soft day/night
+  // division along the light axis, clipped to the disc and baked
+  // over the surface, so every type — not only the living worlds
+  // with their hard per-pixel terminator — reads as a lit sphere:
+  // the night side deepens toward the dark limb, the band at the
+  // terminator stays soft, the day side is untouched. Self-lit
+  // worlds (ember, forge) take it at half strength so their lava
+  // and furnace glow keep reading through the night side.
+  const termStrength = (world.type === 'ember' || world.type === 'forge') ? 0.5 : 1;
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(cx, cy, R, 0, Math.PI * 2);
+  ctx.clip();
+  const tg = ctx.createLinearGradient(cx - LX * R, cy - LY * R, cx + LX * R, cy + LY * R);
+  tg.addColorStop(0, `rgba(2,3,12,${0.42 * termStrength})`);
+  tg.addColorStop(0.42, `rgba(2,3,12,${0.30 * termStrength})`);
+  tg.addColorStop(0.56, `rgba(2,3,12,${0.10 * termStrength})`);
+  tg.addColorStop(0.68, 'rgba(2,3,12,0)');
+  tg.addColorStop(1, 'rgba(2,3,12,0)');
+  ctx.fillStyle = tg;
+  ctx.fillRect(cx - R, cy - R, R * 2, R * 2);
+  ctx.restore();
+
   // Forge spires: shaded rock teeth on the silhouette.
   if (type.silhouette === 'spiked' && world.type !== 'forge') {
     for (let k = 0; k < 15; k += 1) {
@@ -1327,35 +1350,43 @@ function paintPlanetSprite(world) {
     }
   }
 
-  // Atmosphere rim: a thin lit edge plus a faint outer halo.
-  ctx.save();
-  const halo = ctx.createRadialGradient(cx, cy, R * 0.98, cx, cy, R * 1.1);
+  // Atmosphere rim: a thin lit edge plus a faint outer halo —
+  // painted on its OWN cached layer (environment Step 1), not into
+  // the face, so a later step can breathe its intensity per frame
+  // without rebaking the planet. drawWorld composites it over the
+  // face, under the ring's front half.
+  const rim = document.createElement('canvas');
+  rim.width = size;
+  rim.height = size;
+  const rctx = rim.getContext('2d');
+  rctx.save();
+  const halo = rctx.createRadialGradient(cx, cy, R * 0.98, cx, cy, R * 1.1);
   halo.addColorStop(0, 'rgba(0,0,0,0)');
   halo.addColorStop(0.55, `rgba(${STAR_RIM[0]},${STAR_RIM[1]},${STAR_RIM[2]},0.17)`);
   halo.addColorStop(1, 'rgba(0,0,0,0)');
-  ctx.fillStyle = halo;
-  ctx.fillRect(0, 0, size, size);
-  ctx.beginPath();
-  ctx.arc(cx, cy, R - 1, 0, Math.PI * 2);
-  ctx.strokeStyle = type.cloud;
-  ctx.globalAlpha = 0.6;
-  ctx.lineWidth = 4;
-  ctx.stroke();
+  rctx.fillStyle = halo;
+  rctx.fillRect(0, 0, size, size);
+  rctx.beginPath();
+  rctx.arc(cx, cy, R - 1, 0, Math.PI * 2);
+  rctx.strokeStyle = type.cloud;
+  rctx.globalAlpha = 0.6;
+  rctx.lineWidth = 4;
+  rctx.stroke();
   // The bright limb: the rim blazes where the light grazes it, like the
   // cyan edge on the Earth reference. Centred on the light's direction.
   const lang = Math.atan2(LY, LX);
-  ctx.globalAlpha = 0.22;
-  ctx.lineWidth = 9;
-  ctx.beginPath();
-  ctx.arc(cx, cy, R - 1, lang - 1.15, lang + 1.15);
-  ctx.stroke();
-  ctx.globalAlpha = 0.9;
-  ctx.lineWidth = 3;
-  ctx.strokeStyle = world.type === 'ocean' ? '#8fe3ff' : type.cloud;
-  ctx.beginPath();
-  ctx.arc(cx, cy, R - 1, lang - 1.15, lang + 1.15);
-  ctx.stroke();
-  ctx.restore();
+  rctx.globalAlpha = 0.22;
+  rctx.lineWidth = 9;
+  rctx.beginPath();
+  rctx.arc(cx, cy, R - 1, lang - 1.15, lang + 1.15);
+  rctx.stroke();
+  rctx.globalAlpha = 0.9;
+  rctx.lineWidth = 3;
+  rctx.strokeStyle = world.type === 'ocean' ? '#8fe3ff' : type.cloud;
+  rctx.beginPath();
+  rctx.arc(cx, cy, R - 1, lang - 1.15, lang + 1.15);
+  rctx.stroke();
+  rctx.restore();
 
   // Ring, front half: the part of the ring that passes in front of the
   // disc, clipped to the ring's own lower half in ring space.
@@ -1374,7 +1405,7 @@ function paintPlanetSprite(world) {
     strokeRing(fx2);
     fx2.restore();
   }
-  return { main, front };
+  return { main, front, rim };
 }
 
 export function getPlanetSprite(world) {
@@ -1627,6 +1658,10 @@ function drawWorld(ctx, ship, world, showLabels, target, timeSec) {
   ctx.translate(p.x, p.y);
   ctx.rotate(faceRot);
   ctx.drawImage(taken ? getTakenSprite(world) : sprite.main, -box / 2, -box / 2, box, box);
+  // The atmosphere rim rides over the living face (its own cached
+  // layer), under the ring's front half; taken worlds keep their
+  // drained sprite without it.
+  if (sprite.rim && !taken) ctx.drawImage(sprite.rim, -box / 2, -box / 2, box, box);
   if (sprite.front) ctx.drawImage(sprite.front, -box / 2, -box / 2, box, box);
   // Detail reveals itself as the disc grows: full by ~190 px radius.
   const detailAlpha = taken ? 0 : clamp01((radius - 80) / 110);
