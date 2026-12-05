@@ -564,6 +564,25 @@ function paintDustSprite(item) {
   return c;
 }
 
+// Catch-light sprites (environment Step 6): two baked radial
+// flashes — pale starlight, warm firelight — shared by every
+// tumbling fragment.
+function paintGlintSprite(rgb) {
+  const c = document.createElement('canvas');
+  c.width = 48;
+  c.height = 48;
+  const ctx = c.getContext('2d');
+  const grad = ctx.createRadialGradient(24, 24, 1, 24, 24, 23);
+  grad.addColorStop(0, `rgba(${rgb},0.85)`);
+  grad.addColorStop(0.4, `rgba(${rgb},0.28)`);
+  grad.addColorStop(1, `rgba(${rgb},0)`);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 48, 48);
+  return c;
+}
+const glintCool = paintGlintSprite('216,230,255');
+const glintWarm = paintGlintSprite('255,186,102');
+
 const debris = [];
 {
   const rng = mulberry32(4242);
@@ -678,12 +697,25 @@ function drawDebris(ctx, ship, dt, game) {
     const tt = Math.max(0, Math.min(1, ((px - b.x1) * vx + (py - b.y1) * vy) / L2));
     return Math.hypot(px - (b.x1 + vx * tt), py - (b.y1 + vy * tt));
   };
+  const wallR = game ? game.wall.radius : Infinity;
   for (const rock of debris) {
     const wrap = rock.wrap || 2600;
     if (rock.x - ship.x > wrap) rock.x -= wrap * 2;
     if (rock.x - ship.x < -wrap) rock.x += wrap * 2;
     if (rock.y - ship.y > wrap) rock.y -= wrap * 2;
     if (rock.y - ship.y < -wrap) rock.y += wrap * 2;
+    // Slow drift (environment Step 6): every fragment creeps on a
+    // seeded velocity derived from its own seed — the shared field
+    // stream is untouched, the wrap keeps the drift bounded, and
+    // the motion is dt-based like the tumble, so it freezes on
+    // pause with everything else.
+    if (rock.dvx === undefined) {
+      const drng = mulberry32(rock.seed ^ 0xd21f);
+      rock.dvx = range(drng, -5, 5);
+      rock.dvy = range(drng, -5, 5);
+    }
+    rock.x += rock.dvx * dt;
+    rock.y += rock.dvy * dt;
     rock.rot += rock.spin * dt;
     const p = projectToScreen(ship, rock.x, rock.y);
     if (!p.visible) continue;
@@ -702,6 +734,24 @@ function drawDebris(ctx, ship, dt, game) {
     ctx.rotate(rock.rot);
     ctx.globalAlpha = Math.min(0.85, alpha);
     ctx.drawImage(rock.sprite, -r - 4 * p.scale, -r - 4 * p.scale, (r + 4 * p.scale) * 2, (r + 4 * p.scale) * 2);
+    // Catch-light (environment Step 6): as a fragment tumbles, its
+    // lit face sweeps past the light and flashes briefly — a sharp
+    // function of the tumble angle and the item's seed. Fragments
+    // near the firefront flash warm and stronger; the rest flash
+    // pale starlight. Additive, capped, and small: a glint, never
+    // a glow that could hide the ship or a marker.
+    if (rock.cls !== 'dust') {
+      const sweep = 0.5 + 0.5 * Math.cos(rock.rot - (rock.seed % 628) / 100);
+      const glint = Math.pow(sweep, 6);
+      if (glint > 0.45) {
+        const prox = wallR === Infinity ? 0 : clamp01(1 - Math.abs(Math.hypot(rock.x, rock.y) - wallR) / 600);
+        const gr = r * (1.6 + 1.8 * glint);
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.globalAlpha = glint * (0.10 + 0.26 * prox);
+        ctx.drawImage(prox > 0.35 ? glintWarm : glintCool, -gr, -gr, gr * 2, gr * 2);
+        ctx.globalCompositeOperation = 'source-over';
+      }
+    }
     ctx.restore();
   }
   ctx.globalAlpha = 1;
