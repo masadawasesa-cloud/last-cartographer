@@ -135,12 +135,19 @@ function paintFarPanorama(seed) {
       const cloud = clamp01((n1 - 0.36) * 1.6 + (warp - 0.5) * 0.3);
       const wisp = clamp01((n2 - 0.58) * 2.2);
       const i = (y * PANO_W + x) * 4;
-      let rr = 6 + cloud * 26 + wisp * 44;
-      let gg = 7 + cloud * 17 + wisp * 20;
-      let bb = 19 + cloud * 62 + wisp * 62;
+      // Colour grade (environment Step 5): the voids sink darker
+      // so the lit structure stands off them, cloud and wisp
+      // colours run more saturated, and a warm amber field — the
+      // same warp field read the other way — gilds some regions
+      // like distant star-forming dust, so the still sky carries
+      // two hues instead of one.
+      const warm = clamp01((warp - 0.56) * 2.4) * cloud;
+      let rr = 4 + cloud * 30 + wisp * 56 + warm * 46;
+      let gg = 5 + cloud * 15 + wisp * 24 + warm * 22;
+      let bb = 13 + cloud * 84 + wisp * 88 + warm * 6;
       const violet = clamp01((n1 - 0.54) * 1.9);
-      rr += violet * 32;
-      bb += violet * 22;
+      rr += violet * 38;
+      bb += violet * 26;
       img.data[i] = Math.min(255, rr);
       img.data[i + 1] = Math.min(255, gg);
       img.data[i + 2] = Math.min(255, bb);
@@ -172,12 +179,12 @@ function paintMidPanorama(seed) {
       const hueMix = wrapH(u * 0.7 + 55, v * 2 + 9, 2, 11.2, t);
       const i = (y * PANO_W + x) * 4;
       // Indigo filaments shading toward magenta; never a signal hue.
-      // Kept thin and faint: structure over the far layer, never a
-      // second sky that fills the frame.
-      img.data[i] = 74 + hueMix * 88;
-      img.data[i + 1] = 62 + hueMix * 30;
-      img.data[i + 2] = 148 - hueMix * 18;
-      img.data[i + 3] = Math.min(120, fil * 130);
+      // Kept thin: structure over the far layer, never a second sky
+      // that fills the frame. (Strength lifted in the Step 5 grade.)
+      img.data[i] = 66 + hueMix * 104;
+      img.data[i + 1] = 54 + hueMix * 34;
+      img.data[i + 2] = 158 - hueMix * 22;
+      img.data[i + 3] = Math.min(150, fil * 160);
     }
   }
   ctx.putImageData(img, 0, 0);
@@ -192,7 +199,38 @@ function paintMidPanorama(seed) {
     for (const ox of [0, -PANO_W, PANO_W]) {
       if (ox !== 0 && kx + ox - kr > 0 && kx + ox + kr < PANO_W) continue;
       const grad = ctx.createRadialGradient(kx + ox, ky, 0, kx + ox, ky, kr);
-      grad.addColorStop(0, 'rgba(168,150,255,0.13)');
+      // Every third knot runs warm (Step 5 grade): the filament
+      // field gains a second hue at its gathering points.
+      grad.addColorStop(0, k % 3 === 2 ? 'rgba(255,178,110,0.11)' : 'rgba(168,150,255,0.16)');
+      grad.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(kx + ox - kr, ky - kr, kr * 2, kr * 2);
+    }
+  }
+  return c;
+}
+
+function paintNebulaGlow(seed) {
+  // The breathing colour wash (environment Step 5): a transparent
+  // panorama of large, soft colour fields — violet and warm amber
+  // — baked once per sector and drawn over the structure layers
+  // at a slowly breathing strength. The colour is in every still;
+  // the breathing only varies how much. Wrap-safe like the knots.
+  const c = document.createElement('canvas');
+  c.width = PANO_W;
+  c.height = PANO_H;
+  const ctx = c.getContext('2d');
+  const rng = mulberry32(seed ^ 0x77c3);
+  for (let k = 0; k < 12; k += 1) {
+    const kx = rng() * PANO_W;
+    const ky = PANO_H * (0.15 + rng() * 0.7);
+    const kr = 180 + rng() * 240;
+    const warm = k % 3 === 1;
+    const a = 0.10 + rng() * 0.06;
+    for (const ox of [0, -PANO_W, PANO_W]) {
+      if (ox !== 0 && kx + ox - kr > 0 && kx + ox + kr < PANO_W) continue;
+      const grad = ctx.createRadialGradient(kx + ox, ky, 0, kx + ox, ky, kr);
+      grad.addColorStop(0, warm ? `rgba(255,170,100,${a * 0.85})` : `rgba(150,120,255,${a})`);
       grad.addColorStop(1, 'rgba(0,0,0,0)');
       ctx.fillStyle = grad;
       ctx.fillRect(kx + ox - kr, ky - kr, kr * 2, kr * 2);
@@ -208,7 +246,12 @@ function sectorNebula(game) {
   let entry = nebulaCache.get(key);
   if (!entry) {
     const seed = hashString(`neb|${key}`);
-    entry = { far: paintFarPanorama(seed), mid: paintMidPanorama(seed ^ 0x51ab) };
+    entry = {
+      far: paintFarPanorama(seed),
+      mid: paintMidPanorama(seed ^ 0x51ab),
+      glow: paintNebulaGlow(seed),
+      phase: (seed % 628) / 100,
+    };
     nebulaCache.set(key, entry);
     if (nebulaCache.size > 3) nebulaCache.delete(nebulaCache.keys().next().value);
   }
@@ -284,12 +327,19 @@ function drawNearWisps(ctx, ship) {
   ctx.globalAlpha = 1;
 }
 
-function drawNebula(ctx, game) {
+function drawNebula(ctx, game, timeSec) {
   const { ship, dive, wall } = game;
   const layers = sectorNebula(game);
   const yOff = -50 + Math.min(30, Math.hypot(ship.x, ship.y) * 0.004);
   drawPanoLayer(ctx, layers.far, nebulaLayerScroll('far', ship), yOff);
   drawPanoLayer(ctx, layers.mid, nebulaLayerScroll('mid', ship), yOff);
+  // The breathing colour wash rides the mid layer's scroll, so it
+  // never swims against the structure it tints.
+  const breath = 0.62 + 0.38 * (0.5 + 0.5 * Math.sin(timeSec * 0.35 + layers.phase));
+  ctx.save();
+  ctx.globalAlpha = breath;
+  drawPanoLayer(ctx, layers.glow, nebulaLayerScroll('mid', ship), yOff);
+  ctx.restore();
   drawNearWisps(ctx, ship);
   // Dark space held around the active target: a soft local dim over
   // the sky layers only (worlds, the star, and the wall are drawn
@@ -2861,7 +2911,7 @@ function drawBeams(ctx, ship, harvest, timeSec) {
 
 export function renderFrame(ctx, game, dt, timeSec) {
   const { ship, sector, wall, harvest } = game;
-  drawNebula(ctx, game);
+  drawNebula(ctx, game, timeSec);
   drawStarfield(ctx, ship, timeSec);
   // Scene text (world names, star, gate, beam, floating pay) belongs to
   // the play screen only; the title and end screens draw their own words
