@@ -1901,6 +1901,22 @@ const embers = [];
   }
 }
 
+// Ember glow sprite (environment Step 4): one baked radial glow
+// shared by every spark in the fixed ember pool.
+const emberGlow = (() => {
+  const c = document.createElement('canvas');
+  c.width = 48;
+  c.height = 48;
+  const g2 = c.getContext('2d');
+  const g = g2.createRadialGradient(24, 24, 1, 24, 24, 23);
+  g.addColorStop(0, 'rgba(255,240,200,0.9)');
+  g.addColorStop(0.35, 'rgba(255,180,80,0.5)');
+  g.addColorStop(1, 'rgba(255,120,30,0)');
+  g2.fillStyle = g;
+  g2.fillRect(0, 0, 48, 48);
+  return c;
+})();
+
 // Flame tongues (environment Step 3): pre-baked flame strips in a
 // few seeded variants — tapered, curved silhouettes with the heat
 // gradient baked in — plus a fixed table of world-space anchors,
@@ -2062,6 +2078,25 @@ function drawSupernovaWall(ctx, ship, wall, timeSec) {
   blobLayer(2, flameBlobs[0], 118, 0.35, 1.7);
   blobLayer(3, flameBlobs[1], 92, 0.45, 2.3);
   blobLayer(5, flameBlobs[2], 44, 0.5, 3.1);
+  // Heat shimmer (environment Step 4): the deep glow layer drawn
+  // once more along the front, offset a few pixels along the
+  // outward direction with the offset oscillating per point, so
+  // the halo wobbles like hot air. Cached sprite and arithmetic
+  // offsets only — no pixel displacement, no shaders, no
+  // readback — and it stays bound to the front.
+  ctx.globalAlpha = 0.32;
+  for (let i = 0; i < points.length; i += 3) {
+    const p = points[i];
+    let ux = p.x - starP.x;
+    let uy = p.y - starP.y;
+    const ul = Math.hypot(ux, uy) || 1;
+    ux /= ul;
+    uy /= ul;
+    const wob = Math.sin(timeSec * 2.2 + i * 0.8) * 7 * p.scale;
+    const r = Math.max(3, 132 * p.scale);
+    ctx.drawImage(flameBlobs[0], p.x + ux * wob - r, p.y + uy * wob - r, r * 2, r * 2);
+  }
+  ctx.globalAlpha = 1;
   // Tongues: pre-baked flame strips on seeded world-space anchors,
   // licking away from the star, outward. Each base sits on the
   // boiling edge (the front's own displacement), each length
@@ -2090,7 +2125,11 @@ function drawSupernovaWall(ctx, ship, wall, timeSec) {
     ctx.drawImage(tongueSprites[t.variant], 0, -wid / 2, len, wid);
     ctx.restore();
   }
-  // Embers thrown off the front, drifting outward and fading.
+  // Embers thrown off the front, drifting outward and fading
+  // (environment Step 4): the fixed seeded pool renders as a baked
+  // glow sprite around a hot core, brightness flickering per ember
+  // on its own seeded phase. Pool size, seeds and trajectories are
+  // unchanged; alpha is capped per ember.
   ctx.fillStyle = '#ffc46b';
   for (const e of embers) {
     const life = (timeSec * 0.14 * e.speed + e.ph) % 1;
@@ -2098,7 +2137,11 @@ function drawSupernovaWall(ctx, ship, wall, timeSec) {
     const rr = wall.radius + life * 700;
     const p = projectToScreen(ship, Math.cos(a) * rr, Math.sin(a) * rr);
     if (!p.visible) continue;
-    ctx.globalAlpha = (1 - life) * 0.85;
+    const fade = 1 - life;
+    const glowR = Math.max(2, e.size * p.scale * 5);
+    ctx.globalAlpha = fade * 0.5 * (0.7 + 0.3 * Math.sin(timeSec * 3 + e.ph * 17));
+    ctx.drawImage(emberGlow, p.x - glowR, p.y - glowR, glowR * 2, glowR * 2);
+    ctx.globalAlpha = fade * 0.85;
     ctx.beginPath();
     ctx.arc(p.x, p.y, Math.max(0.7, e.size * p.scale), 0, Math.PI * 2);
     ctx.fill();
